@@ -3,10 +3,10 @@
     <img src="dashboard/frontend/public/logo.png" alt="QuantiVision Logo" width="84" height="84" />
   </a>
 
-  <h1>QuantiVision Terminal</h1>
+  <h1>QuantiVision TradeOS</h1>
 
   <p>
-    <strong>Institutional Hybrid Quantitative Trading &amp; AI Forecasting Platform</strong><br />
+    <strong>Quant Trading Engine + Terminal · Institutional Hybrid Quantitative Trading &amp; AI Forecasting Platform</strong><br />
     NautilusTrader Rust Core · Purged ML Ensembles · Local CUDA Foundation Models · Real-Time Multi-Asset Terminal
   </p>
 
@@ -136,8 +136,8 @@ flowchart LR
 Clone the repository and run the following commands from its root.
 
 ```bash
-git clone https://github.com/jatin711-debug/Python-HFT-Engine.git
-cd Python-HFT-Engine
+git clone https://github.com/jatin711-debug/quantivision-tradeos.git
+cd quantivision-tradeos
 ```
 
 ### Run the offline demo
@@ -332,7 +332,7 @@ Copy [`.env.example`](.env.example) to `.env`. Never commit `.env` or API secret
 <summary><strong>Repository Structure</strong></summary>
 
 ```text
-Python-HFT-Engine/
+quantivision-tradeos/
 ├── nautilus_cli.py                      # Unified CLI entrypoint
 ├── requirements.txt                     # Core Python & NautilusTrader dependencies
 ├── requirements-gpu.txt                 # Local CUDA GPU deps (Chronos-3 & TimesFM 3.0)
