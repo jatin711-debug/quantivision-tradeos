@@ -3,6 +3,7 @@ models/saved
 *.log
 catboost_info/
 node_modules
+.vite/
 *.db
 .env
 data_catalog/
