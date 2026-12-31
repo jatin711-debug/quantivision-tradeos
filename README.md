@@ -16,11 +16,13 @@
     <img src="https://img.shields.io/badge/Engine-NautilusTrader-18181b?style=flat-square" alt="NautilusTrader" />
     <img src="https://img.shields.io/badge/GPU-Chronos--3%20Base%20%2B%20TimesFM%203.0-18181b?style=flat-square&logo=nvidia&logoColor=76b900" alt="CUDA Foundation Models" />
     <img src="https://img.shields.io/badge/Frontend-React%20%2B%20Lightweight%20Charts-18181b?style=flat-square&logo=react&logoColor=61dafb" alt="React + Lightweight Charts" />
-    <img src="https://img.shields.io/badge/Tests-17%2F17%20Passing-10b981?style=flat-square" alt="Tests Passing" />
+    <a href="terminal/README.md"><img src="https://img.shields.io/badge/Rust-Ratatui%200.30.2-18181b?style=flat-square&logo=rust" alt="Rust terminal with Ratatui 0.30.2" /></a>
+    <a href="#testing--verification"><img src="https://img.shields.io/badge/Tests-Python%20%7C%20Rust%20%7C%20FastAPI-10b981?style=flat-square" alt="Python, Rust and FastAPI tests" /></a>
   </p>
 
   <p>
     <a href="#quick-start">Quick Start</a> ·
+    <a href="#native-rust-terminal">Rust Terminal</a> ·
     <a href="#architecture">Architecture</a> ·
     <a href="#gpu-foundation-models">GPU Models</a> ·
     <a href="#terminal--drawing-suite">Terminal &amp; Fibonacci Tools</a> ·
@@ -34,7 +36,30 @@
 
 ## Overview
 
-**QuantiVision Terminal** combines **[NautilusTrader](https://nautilustrader.io/)**'s Rust-native event-driven execution core with a leak-free Python machine learning stack, **50 compiled $O(1)$ & strictly causal price-action indicators**, **local CUDA Time-Series Foundation Models** (**Amazon Chronos-3 Base** + **Google TimesFM 3.0**), and a high-density **React + TradingView Lightweight Charts** web workstation covering both **Crypto** and **US Equities**.
+**QuantiVision Terminal** combines [NautilusTrader](https://nautilustrader.io/), Python strategies and local forecasting models for crypto and US equities. The [native Rust terminal](#native-rust-terminal) and [React dashboard](#terminal--drawing-suite) share the same FastAPI and WebSocket backend. You can run both clients at once.
+
+### Native Rust terminal
+
+![QuantiVision's offline AAPL demo with 15-minute candlesticks, 9- and 21-bar moving averages, six hours of forecast bands, risk limits and the simulated ledger](terminal/docs/desk.png)
+
+**Try this view** from the repository root with Rust 1.88+ and Cargo. The demo uses fixed sample data and runs without Python, a GPU, broker credentials or a dashboard server.
+
+```sh
+cargo run --locked -- --demo --market stocks
+```
+
+Press `c` for candlesticks and `e` for the moving averages shown above. Use `←` and `→` to inspect bars, `End` to return to the latest bar, `?` for help and `q` to quit.
+
+| View | What you can do |
+|---|---|
+| `1` Desk | Switch markets with `m`, toggle forecasts with `f` and inspect the simulated ledger with `p`. |
+| `2` Markets | Select a ticker with `↑` or `↓` and press `Enter` to open its chart. |
+| `3` Backtest | Choose a strategy with `a`, set the interval and lookback with `t` and `d`, then press `Enter` to run. |
+| `4` Alpaca | Inspect the configured account, positions and open orders. Press `r` to refresh. |
+
+The Rust client is **read-only**. The Desk shows the server's simulated ledger. The Alpaca view labels the configured paper or live account. The client cannot submit orders or change the server's trading settings.
+
+Press `/` to enter commands such as `stocks NVDA`, `tf 1h 30d` or `fc ensemble`. See the [terminal guide](terminal/README.md) for shortcuts, data freshness, forecast fallbacks and plain-text snapshots.
 
 ### Platform Highlights
 
@@ -46,6 +71,7 @@
 | **Leak-Free ML Alpha** | Triple-barrier `PurgedAlphaEnsemble` (LightGBM + XGBoost) and multi-asset `PurgedCrossSectionalRanker` evaluated strictly out-of-sample on Spearman Rank IC, ICIR, and top-minus-bottom spreads. |
 | **Local CUDA Foundation Models** | **Amazon Chronos-3 Base (`473M`)** + **Google TimesFM 3.0 (`330M`)** kept hot in VRAM together (`~2.2 GB` on 4 GB+ NVIDIA GPUs) with startup pre-warming, non-crossing `q10–q90` probability cones, natural-language event steering, and inverse-uncertainty sizing. |
 | **Institutional Web Terminal** | **Black & Silver (Noir)**, **Slate Dark**, and **Light** themes; `1m–1d` × `1–365d` cached candles; full native **Fibonacci & Drawing Toolbar**; GPU pre-warm Boot Screen; SQLite-persisted trades/positions; and `Ctrl+K` command palette. |
+| **[Native Rust terminal](terminal/README.md)** | Ratatui charts, EMA overlays, forecast bands, market watchlists, single-asset backtests and read-only Alpaca account snapshots. |
 
 ---
 
@@ -78,6 +104,7 @@ flowchart LR
     subgraph UI["QuantiVision Terminal"]
         API["FastAPI + WebSocket\ndashboard/nautilus_server.py"]
         WEB["React + Lightweight Charts\ndashboard/frontend/"]
+        TUI["Rust + Ratatui\nterminal/"]
     end
 
     BV --> PQ
@@ -99,23 +126,44 @@ flowchart LR
     FM --> API
     BT --> API
     API <--> WEB
+    API <--> TUI
 ```
 
 ---
 
 ## Quick Start
 
-Requires **Python 3.10+** (tested on `3.12`) and **Node.js 18+**. Public Binance crypto feeds, Parquet caching, backtesting, and simulated paper trading work out of the box with **zero API keys**.
-
-### 1. Install Core Dependencies
+Clone the repository and run the following commands from its root.
 
 ```bash
 git clone https://github.com/jatin711-debug/Python-HFT-Engine.git
 cd Python-HFT-Engine
-
-python3 -m pip install -r requirements.txt
-cp .env.example .env
 ```
+
+### Run the offline demo
+
+With **Rust 1.88+** and Cargo, launch the crypto Desk in a UTF-8 terminal. Use at least 64 × 18 characters. A window of 120 × 32 or larger shows the full layout.
+
+```sh
+cargo run --locked -- --demo
+```
+
+On Windows, build the optimized executable once and launch it directly from PowerShell.
+
+```powershell
+cargo build --locked --release
+.\target\release\quantivision.exe --demo
+```
+
+### 1. Install the backend for connected use
+
+The backend requires **Python 3.10+** (tested on `3.12`). Public crypto data and local simulation work without broker credentials. Use `python` in place of `python3` on Windows if needed.
+
+```bash
+python3 -m pip install -r requirements.txt
+```
+
+To customize the backend, copy [`.env.example`](.env.example) to `.env` if you don't already have one.
 
 ### 2. Optional Local CUDA GPU Setup (Chronos-3 Base + TimesFM 3.0)
 
@@ -123,21 +171,29 @@ Skip this step for CPU-only usage (the `/api/forecast` endpoint transparently fa
 
 ```bash
 # Install PyTorch with CUDA support (adjust wheel index for your driver)
-pip install torch>=2.2.0 --index-url https://download.pytorch.org/whl/cu124
+python3 -m pip install "torch>=2.2.0" --index-url https://download.pytorch.org/whl/cu124
 
 # Install Chronos-3 & TimesFM 3.0
-pip install -r requirements-gpu.txt
+python3 -m pip install -r requirements-gpu.txt
 ```
 
 ### 3. Launch QuantiVision Terminal
 
-Start the backend API, live feeds, and GPU pre-warmer on port `8000`:
+Start the backend on localhost and leave it running.
 
 ```bash
-python3 dashboard/nautilus_server.py
+python3 -m uvicorn dashboard.nautilus_server:app --host 127.0.0.1 --port 8000
 ```
 
-In a second terminal, start the React + Vite frontend on port `5173`:
+In a second shell, start the Rust client from the repository root.
+
+```bash
+cargo run --locked --release
+```
+
+The default server is `http://127.0.0.1:8000`. Set `QV_SERVER` in the client shell or pass `--server` to use another dashboard. The Rust client works independently of the React development server.
+
+For the web dashboard, use **Node.js 18+** to start the React + Vite frontend on port `5173`.
 
 ```bash
 cd dashboard/frontend
@@ -184,12 +240,12 @@ python3 nautilus_cli.py live-alpaca --symbols AAPL MSFT NVDA AMZN GOOGL META AMD
 
 ## Terminal & Drawing Suite
 
-### Workspace Views (`dashboard/frontend/`)
+### Web dashboard views (`dashboard/frontend/`)
 - **Trading Terminal**: Live ticker strip (`+ Add Pair/Ticker`), clean `O(1)` incremental candlestick/area/line chart (`1m/5m/15m/1h/4h/1d` × `1D–1Y` + custom days with 45s client LRU cache), opt-in indicator overlays (off by default), `RSI` / `MACD` / `Squeeze` oscillators, **AI Forecast** cone, collapsible bottom blotter, Risk Kill Switch, and dual **Local Sim / Alpaca Paper** Order Ticket.
 - **Backtest & ML Lab**: Single-asset and cross-sectional multi-asset portfolio backtests + purged walk-forward ML with equity curves and per-symbol attribution.
 - **Markets Screener**, **Positions & Risk**, **Execution Blotter** (with CSV export), **Analytics & 24-Metric Telemetry**, **Brokers & Settings** (with **Black & Silver / Slate / Light** theme picker), and global **`Ctrl+K` Command Palette**.
 
-### Native Chart Drawing & Fibonacci Suite
+### Web chart drawing and Fibonacci tools
 Implemented via Lightweight Charts v5 `ISeriesPrimitive` Canvas2D rendering ([`drawingPrimitives.js`](dashboard/frontend/src/components/chart/drawingPrimitives.js), [`DrawingToolbar.jsx`](dashboard/frontend/src/components/chart/DrawingToolbar.jsx)) with per-symbol `localStorage` persistence:
 
 - **Fibonacci Suite**: **Fib Retracement** (shaded `0`–`1` with highlighted `0.618–0.65` Golden Pocket), **Trend-Based Fib Extension** (`A → B → C`, `0.382–2.618`), **Fib Time Zones** (`1, 2, 3, 5, 8, 13, 21, 34, 55`), and 1-click **Auto-Fib (Live Swings)**.
@@ -298,6 +354,8 @@ Python-HFT-Engine/
 │   ├── strategies/                      # Adaptive, Carry+Trend, ML Alpha & CS Portfolio
 │   ├── backtest/                        # Single-asset & multi-asset Nautilus runners
 │   └── live/                            # TradingNode, PaperLedger, Alpaca & Binance adapters
+├── Cargo.toml                           # Rust workspace
+├── terminal/                            # Ratatui client, offline demo and smoke tests
 ├── dashboard/
 │   ├── nautilus_server.py               # FastAPI + WebSocket backend + GPU pre-warmer
 │   ├── database.py                      # SQLite persistence layer
@@ -312,11 +370,28 @@ Python-HFT-Engine/
 
 ## Testing & Verification
 
-```bash
-python3 -m pytest -v
+Run the Rust tests and check formatting and lints from the repository root.
+
+```sh
+cargo test --workspace --locked
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-Covers **17/17 passing tests**: zero training-serving skew, zero-repainting causal SMC/FVG/Squeeze/Volume Profile, triple-barrier purged walk-forward ML, cross-sectional Rank IC, deterministic NautilusTrader Maker-First backtests, OFI & kill switches, SQLite restart persistence, `/api/candles`, Alpaca crypto short guardrails, and `/api/forecast` non-crossing quantiles + event steering.
+With the Python dependencies installed, test the compiled client against the real FastAPI routes. The [smoke test](terminal/tests/dashboard_smoke.py) uses fixture data, a temporary database and a local server. It disables broker credentials and model downloads.
+
+```sh
+cargo build --locked --release
+python3 -B terminal/tests/dashboard_smoke.py --release
+```
+
+Run the Python engine suite separately.
+
+```bash
+python3 -m pytest -v tests
+```
+
+The engine tests cover streaming features, walk-forward ML, deterministic backtests, risk limits, SQLite persistence, chart history and forecast quantiles.
 
 ---
 
