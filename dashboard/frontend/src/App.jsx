@@ -30,6 +30,7 @@ import {
 import { Navbar } from './components/layout/Navbar';
 import { Sidebar } from './components/layout/Sidebar';
 import { CommandPalette } from './components/CommandPalette';
+import { BootScreen } from './components/BootScreen';
 
 import { ChartSection } from './components/ChartSection';
 import { PositionsPanel } from './components/PositionsPanel';
@@ -89,6 +90,7 @@ function App() {
     const dispatch = useDispatch();
     const theme = useSelector(selectTheme);
     const [activeView, setActiveView] = useState('dashboard');
+    const [bootComplete, setBootComplete] = useState(false);
 
     const marketType = useSelector(selectMarketType);
     const connected = useSelector(selectConnected);
@@ -108,9 +110,22 @@ function App() {
 
     const { sendMessage } = useWebSocket(WS_URLS[marketType]);
 
+    // Show institutional Boot / GPU Pre-Warm screen on initial launch until ready or skipped
+    const hasMarketData = Object.keys(coins).length > 0;
+    if (!bootComplete) {
+        return (
+            <BootScreen
+                wsConnected={connected}
+                hasMarketData={hasMarketData}
+                onReady={() => setBootComplete(true)}
+                onSkip={() => setBootComplete(true)}
+            />
+        );
+    }
+
     // Allow jumping straight into Backtest Lab or Settings even before live feed finishes preloading
     const needsLiveFeed = !['backtest', 'settings'].includes(activeView);
-    if (needsLiveFeed && (!connected || Object.keys(coins).length === 0)) {
+    if (needsLiveFeed && (!connected || !hasMarketData)) {
         return (
             <div
                 className="min-h-screen flex items-center justify-center p-6"

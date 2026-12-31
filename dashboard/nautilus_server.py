@@ -133,7 +133,7 @@ class ForecastRequest(BaseModel):
     horizon: int = Field(default=24, ge=4, le=64)
     model: str = Field(default="chronos3", pattern="^(chronos3|timesfm|ensemble)$")
     chronos_size: Optional[str] = Field(default=None, pattern="^(tiny|mini|small|base|large)$")
-    timesfm_version: str = Field(default="2.5", pattern="^(2\\.5|3\\.0)$")
+    timesfm_version: str = Field(default="3.0", pattern="^(3\\.0)$")
     context_note: str = Field(default="", max_length=400)
     allow_synthetic: bool = True
 
@@ -279,6 +279,19 @@ class UnifiedMarketHub:
         self._crypto_ws: Optional[Any] = None
         self._running = False
         self._started_at = datetime.now(timezone.utc)
+        self.gpu_boot: Dict[str, Any] = {
+            "stage": "idle",
+            "progress": 0,
+            "message": "Initializing NautilusTrader core...",
+            "chronos3_loaded": False,
+            "chronos3_id": "",
+            "timesfm3_loaded": False,
+            "timesfm3_id": "",
+            "vram_allocated_mb": 0.0,
+            "vram_total_mb": 0.0,
+            "error": "",
+            "ready": False,
+        }
         self._restore_from_db()
 
     def get_ledger(self, market: str) -> PaperExecutionLedger:
@@ -414,7 +427,124 @@ class UnifiedMarketHub:
         self._tasks.append(asyncio.create_task(self._preload_and_stream_crypto()))
         self._tasks.append(asyncio.create_task(self._preload_and_poll_stocks()))
         self._tasks.append(asyncio.create_task(self._broadcast_loop()))
+        if os.getenv("DISABLE_GPU_PREWARM", "false").lower() != "true":
+            self._tasks.append(asyncio.create_task(self._prewarm_gpu_models()))
+        else:
+            self.gpu_boot.update({"stage": "ready", "progress": 100, "ready": True, "message": "GPU pre-warm skipped"})
         logger.info("UnifiedMarketHub background feeds started")
+
+    def _read_vram_mb(self) -> tuple[float, float]:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                alloc = round(torch.cuda.memory_allocated(0) / (1024 ** 2), 1)
+                total = round(torch.cuda.get_device_properties(0).total_memory / (1024 ** 2), 1)
+                return alloc, total
+        except Exception:
+            pass
+        return 0.0, 0.0
+
+    async def _prewarm_gpu_models(self) -> None:
+        """Pre-load Chronos-3 Base & TimesFM 3.0 onto local CUDA GPU during startup."""
+        loop = asyncio.get_running_loop()
+
+        def _warm():
+            from nautilus_engine.ml.foundation_models import get_foundation_manager
+
+            self.gpu_boot.update({
+                "stage": "detecting",
+                "progress": 15,
+                "message": "Detecting CUDA hardware & VRAM...",
+            })
+            mgr = get_foundation_manager()
+            hw = mgr.hw
+            alloc_mb, total_mb = self._read_vram_mb()
+            self.gpu_boot.update({
+                "vram_allocated_mb": alloc_mb,
+                "vram_total_mb": total_mb,
+            })
+
+            if not hw.torch_installed or hw.device == "cpu":
+                self.gpu_boot.update({
+                    "stage": "ready",
+                    "progress": 100,
+                    "ready": True,
+                    "message": "Running in CPU mode (no CUDA device detected)",
+                })
+                return
+
+            if hw.chronos_installed:
+                try:
+                    self.gpu_boot.update({
+                        "stage": "loading_chronos3",
+                        "progress": 35,
+                        "message": f"Loading Amazon Chronos-3 ({hw.recommended_chronos_size}) onto {hw.gpu_name}...",
+                    })
+                    mgr._load_chronos3(hw.recommended_chronos_size)
+                    alloc_mb, total_mb = self._read_vram_mb()
+                    self.gpu_boot.update({
+                        "chronos3_loaded": True,
+                        "chronos3_id": mgr._chronos_loaded_id,
+                        "vram_allocated_mb": alloc_mb,
+                        "vram_total_mb": total_mb,
+                        "progress": 65,
+                        "message": f"Loaded {mgr._chronos_loaded_id} ({alloc_mb:.0f} MB VRAM)",
+                    })
+                except Exception as exc:
+                    logger.warning("GPU pre-warm Chronos-3 skipped: %s", exc)
+                    self.gpu_boot["error"] = f"Chronos-3: {exc}"
+
+            if hw.timesfm_installed and not hw.low_vram_mode:
+                try:
+                    self.gpu_boot.update({
+                        "stage": "loading_timesfm3",
+                        "progress": 75,
+                        "message": f"Loading Google TimesFM 3.0 onto {hw.gpu_name}...",
+                    })
+                    _, hf_id = mgr._load_timesfm(version="3.0")
+                    alloc_mb, total_mb = self._read_vram_mb()
+                    self.gpu_boot.update({
+                        "timesfm3_loaded": True,
+                        "timesfm3_id": hf_id,
+                        "vram_allocated_mb": alloc_mb,
+                        "vram_total_mb": total_mb,
+                        "progress": 95,
+                        "message": f"Loaded {hf_id} ({alloc_mb:.0f} / {total_mb:.0f} MB VRAM)",
+                    })
+                except Exception as exc:
+                    logger.warning("GPU pre-warm TimesFM 3.0 skipped: %s", exc)
+                    prev = self.gpu_boot.get("error", "")
+                    self.gpu_boot["error"] = f"{prev}; TimesFM 3.0: {exc}".strip("; ")
+
+            alloc_mb, total_mb = self._read_vram_mb()
+            self.gpu_boot.update({
+                "stage": "ready",
+                "progress": 100,
+                "ready": True,
+                "vram_allocated_mb": alloc_mb,
+                "vram_total_mb": total_mb,
+                "message": "GPU foundation models hot in VRAM — ready for instant inference",
+            })
+            logger.info(
+                "GPU pre-warm complete: chronos3=%s timesfm3=%s vram=%.0f/%.0f MB",
+                self.gpu_boot["chronos3_loaded"],
+                self.gpu_boot["timesfm3_loaded"],
+                alloc_mb,
+                total_mb,
+            )
+
+        try:
+            await loop.run_in_executor(None, _warm)
+        except Exception as exc:
+            logger.warning("GPU pre-warm task failed: %s", exc)
+            self.gpu_boot.update({
+                "stage": "ready",
+                "progress": 100,
+                "ready": True,
+                "error": str(exc),
+                "message": "Terminal ready (GPU models will lazy-load on first forecast)",
+            })
 
     async def stop(self) -> None:
         self._running = False
@@ -750,6 +880,42 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.get("/api/boot/status")
+async def get_boot_status():
+    """Return live startup progress across market data feeds and GPU foundation models."""
+    from nautilus_engine.ml.foundation_models import get_foundation_manager
+
+    mgr = get_foundation_manager()
+    crypto_loaded = sum(1 for st in hub.crypto_symbols.values() if len(st.candles) > 0)
+    crypto_total = max(len(hub.crypto_symbols), 1)
+    stocks_loaded = sum(1 for st in hub.stock_symbols.values() if len(st.candles) > 0)
+    stocks_total = max(len(hub.stock_symbols), 1)
+
+    feeds_ready = crypto_loaded > 0
+    gpu_ready = bool(hub.gpu_boot.get("ready", False))
+    # Overall weighted progress: 25% market feeds + 75% GPU model warmup
+    feed_pct = min(100, int((crypto_loaded / crypto_total) * 100))
+    gpu_pct = int(hub.gpu_boot.get("progress", 0))
+    overall_pct = min(100, int(0.25 * feed_pct + 0.75 * gpu_pct))
+    if feeds_ready and gpu_ready:
+        overall_pct = 100
+
+    return {
+        "ok": True,
+        "ready": feeds_ready and gpu_ready,
+        "overall_progress": overall_pct,
+        "feeds": {
+            "crypto_loaded": crypto_loaded,
+            "crypto_total": crypto_total,
+            "stocks_loaded": stocks_loaded,
+            "stocks_total": stocks_total,
+            "ready": feeds_ready,
+        },
+        "gpu": hub.gpu_boot,
+        "hardware": mgr.hw.to_dict(),
+    }
 
 
 @app.get("/api/status")

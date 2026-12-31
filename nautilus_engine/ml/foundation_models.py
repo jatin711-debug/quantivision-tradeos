@@ -52,8 +52,7 @@ CHRONOS3_MODELS: Dict[str, Dict[str, Any]] = {
 }
 
 TIMESFM_MODELS: Dict[str, Dict[str, Any]] = {
-    "2.5": {"hf_id": "google/timesfm-2.5-200m-pytorch", "params_m": 200, "vram_gb_fp16": 0.85, "license": "Apache-2.0"},
-    "3.0": {"hf_id": "google/timesfm-3.0-pytorch", "params_m": 330, "vram_gb_fp16": 1.40, "license": "Non-Commercial Research"},
+    "3.0": {"hf_id": "google/timesfm-3.0-pytorch", "params_m": 330, "vram_gb_fp16": 1.35, "license": "Non-Commercial Research"},
 }
 
 
@@ -146,10 +145,11 @@ def detect_hardware_profile() -> HardwareProfile:
 
     if device == "cuda":
         if vram_gb <= 5.5:
-            # 4 GB NVIDIA sweet spot: Chronos-3 Small (156M ~320 MB fp16) + sequential unload
-            rec_chronos = "small"
+            # 4 GB NVIDIA sweet spot: keep Chronos-3 Base (473M, ~950 MB fp16) +
+            # TimesFM 3.0 (330M, ~1.3 GB) both hot in VRAM (~2.3 GB total < 4 GB)
+            rec_chronos = "base"
             rec_ctx = 512
-            low_vram = True
+            low_vram = vram_gb < 3.5
         elif vram_gb <= 10.5:
             rec_chronos = "base"
             rec_ctx = 1024
@@ -176,7 +176,7 @@ def detect_hardware_profile() -> HardwareProfile:
         chronos_installed=chronos_ok,
         timesfm_installed=timesfm_ok,
         recommended_chronos_size=rec_chronos,
-        recommended_timesfm_version="2.5",
+        recommended_timesfm_version="3.0",
         recommended_max_context=rec_ctx,
     )
 
@@ -416,16 +416,23 @@ class FoundationModelManager:
         device_map = self.hw.device if self.hw.device in ("cuda", "mps") else "cpu"
         dtype = torch.float16 if device_map == "cuda" else torch.float32
         logger.info("Loading %s on %s (dtype=%s)", hf_id, device_map, dtype)
-        self._chronos_pipeline = Chronos3Pipeline.from_pretrained(
-            hf_id,
-            device_map=device_map,
-            torch_dtype=dtype,
-        )
+        try:
+            self._chronos_pipeline = Chronos3Pipeline.from_pretrained(
+                hf_id,
+                device_map=device_map,
+                dtype=dtype,
+            )
+        except TypeError:
+            self._chronos_pipeline = Chronos3Pipeline.from_pretrained(
+                hf_id,
+                device_map=device_map,
+                torch_dtype=dtype,
+            )
         self._chronos_loaded_id = hf_id
         return self._chronos_pipeline
 
-    def _load_timesfm(self, version: str = "2.5") -> Tuple[Any, str]:
-        meta = TIMESFM_MODELS.get(version, TIMESFM_MODELS["2.5"])
+    def _load_timesfm(self, version: str = "3.0") -> Tuple[Any, str]:
+        meta = TIMESFM_MODELS["3.0"]
         hf_id = meta["hf_id"]
         if self._timesfm_model is not None and self._timesfm_loaded_id == hf_id:
             return self._timesfm_model, hf_id
@@ -435,36 +442,17 @@ class FoundationModelManager:
             self.unload_timesfm()
 
         import torch
-
-        if version == "3.0":
-            from timesfm3 import ModelConfig, TimesFM3Evaluator
-
-            cfg = ModelConfig(
-                checkpoint_path=hf_id,
-                per_core_batch_size=8 if self.hw.low_vram_mode else 16,
-                device=self.hw.device if self.hw.device == "cuda" else "cpu",
-            )
-            self._timesfm_model = TimesFM3Evaluator(cfg)
-            self._timesfm_loaded_id = hf_id
-            return self._timesfm_model, hf_id
-
         import timesfm
 
-        if self.hw.device == "cuda":
+        device = self.hw.device if self.hw.device == "cuda" else "cpu"
+        if device == "cuda":
             torch.set_float32_matmul_precision("high")
-        model = timesfm.TimesFM_2p5_200M_torch.from_pretrained(hf_id)
-        model.compile(
-            timesfm.ForecastConfig(
-                max_context=self.hw.recommended_max_context,
-                max_horizon=64,
-                normalize_inputs=True,
-                use_continuous_quantile_head=True,
-                force_flip_invariance=True,
-                infer_is_positive=True,
-                fix_quantile_crossing=True,
-            )
+        logger.info("Loading %s on %s", hf_id, device)
+        self._timesfm_model = timesfm.TimesFM3Forecaster.from_pretrained(
+            hf_id,
+            device=device,
+            per_core_batch_size=8 if self.hw.low_vram_mode else 16,
         )
-        self._timesfm_model = model
         self._timesfm_loaded_id = hf_id
         return self._timesfm_model, hf_id
 
@@ -477,18 +465,24 @@ class FoundationModelManager:
         context_note: str = "",
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, str, bool, Optional[float], Optional[float]]:
         chosen_size = size or self.hw.recommended_chronos_size
-        # 4 GB VRAM safety guard: cap `large` down to `base` if VRAM <= 5.5 GB
+        # 4 GB VRAM safety guard: cap `large` (1.5B, 3.02 GB) down to `base` (473M, 947 MB)
         if self.hw.device == "cuda" and self.hw.vram_gb <= 5.5 and chosen_size == "large":
-            logger.warning("Downshifting chronos-3-large -> chronos-3-small to prevent 4 GB VRAM OOM")
-            chosen_size = "small"
+            logger.warning("Downshifting chronos-3-large -> chronos-3-base to prevent 4 GB VRAM OOM")
+            chosen_size = "base"
 
         pipeline = self._load_chronos3(chosen_size)
         ctx_len = min(len(df), self.hw.recommended_max_context)
         sub = df.tail(ctx_len)
+        # Build a strictly regular timestamp index so equities weekend/after-hours
+        # gaps never trigger Chronos-3 irregular-frequency validation errors.
+        end_ts = pd.Timestamp(sub.index[-1])
+        if end_ts.tzinfo is not None:
+            end_ts = end_ts.tz_convert("UTC").tz_localize(None)
+        regular_ts = pd.date_range(end=end_ts, periods=len(sub), freq="15min")
         ctx_df = pd.DataFrame(
             {
-                "id": symbol.upper(),
-                "timestamp": pd.to_datetime(sub.index, utc=True).tz_localize(None),
+                "item_id": symbol.upper(),
+                "timestamp": regular_ts,
                 "target": sub["close"].to_numpy(dtype=np.float32),
             }
         )
@@ -533,32 +527,36 @@ class FoundationModelManager:
         self,
         df: pd.DataFrame,
         horizon: int,
-        version: str = "2.5",
+        version: str = "3.0",
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, str]:
-        model, hf_id = self._load_timesfm(version=version)
+        model, hf_id = self._load_timesfm(version="3.0")
         ctx_len = min(len(df), self.hw.recommended_max_context)
         arr = df["close"].to_numpy(dtype=np.float32)[-ctx_len:]
 
         import torch
 
         with torch.inference_mode():
-            if version == "3.0":
-                outputs = list(model.predict_batch([arr], horizon=horizon, return_quantiles=True))
-                qs = np.asarray(outputs[0].quantiles, dtype=np.float64)  # (H, 9): q10..q90
-                q10 = qs[:, 0]
-                q25 = 0.5 * (qs[:, 1] + qs[:, 2])
-                q50 = qs[:, 4]
-                q75 = 0.5 * (qs[:, 6] + qs[:, 7])
-                q90 = qs[:, 8]
+            out = model.predict(
+                context=arr,
+                horizon=horizon,
+                return_quantiles=True,
+                make_positive=True,
+                sort_quantiles=True,
+            )
+            qs = np.asarray(out.quantiles, dtype=np.float64)
+            # Support both (H, 9) [q10..q90] and (H, 10) [mean, q10..q90] layouts
+            if qs.ndim == 2 and qs.shape[1] >= 10:
+                q10 = qs[:horizon, 1]
+                q25 = 0.5 * (qs[:horizon, 2] + qs[:horizon, 3])
+                q50 = qs[:horizon, 5]
+                q75 = 0.5 * (qs[:horizon, 7] + qs[:horizon, 8])
+                q90 = qs[:horizon, 9]
             else:
-                _, q_out = model.forecast(horizon=horizon, inputs=[arr])
-                # q_out shape: (1, H, 10) -> [mean, q10, q20, q30, q40, q50, q60, q70, q80, q90]
-                qs = np.asarray(q_out[0], dtype=np.float64)
-                q10 = qs[:, 1]
-                q25 = 0.5 * (qs[:, 2] + qs[:, 3])
-                q50 = qs[:, 5]
-                q75 = 0.5 * (qs[:, 7] + qs[:, 8])
-                q90 = qs[:, 9]
+                q10 = qs[:horizon, 0]
+                q25 = 0.5 * (qs[:horizon, 1] + qs[:horizon, 2])
+                q50 = qs[:horizon, 4]
+                q75 = 0.5 * (qs[:horizon, 6] + qs[:horizon, 7])
+                q90 = qs[:horizon, 8]
 
         return q10, q25, q50, q75, q90, hf_id
 
@@ -570,7 +568,7 @@ class FoundationModelManager:
         horizon: int = 24,
         model: str = "chronos3",            # "chronos3" | "timesfm" | "ensemble"
         chronos_size: Optional[str] = None,
-        timesfm_version: str = "2.5",
+        timesfm_version: str = "3.0",
         context_note: str = "",
     ) -> FoundationForecastResult:
         """
@@ -618,7 +616,7 @@ class FoundationModelManager:
                         q10, q25, q50, q75, q90, steered = _apply_context_steering_heuristic(
                             last_price, q10, q25, q50, q75, q90, context_note
                         )
-                    lic = TIMESFM_MODELS.get(timesfm_version, TIMESFM_MODELS["2.5"])["license"]
+                    lic = TIMESFM_MODELS["3.0"]["license"]
                     return _finalize_result(
                         symbol=symbol, timeframe=timeframe, horizon=horizon,
                         model_requested=req, model_used=hf_id, license_str=lic,

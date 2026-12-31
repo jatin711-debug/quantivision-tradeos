@@ -205,7 +205,7 @@ export const ChartSection = () => {
     const [forecastOpen, setForecastOpen] = useState(false);
     const [forecastModel, setForecastModel] = useState('chronos3');
     const [chronosSize, setChronosSize] = useState('auto');
-    const [timesfmVersion, setTimesfmVersion] = useState('2.5');
+    const [timesfmVersion, setTimesfmVersion] = useState('3.0');
     const [forecastHorizon, setForecastHorizon] = useState(24);
     const [contextNote, setContextNote] = useState('');
     const [forecastLoading, setForecastLoading] = useState(false);
@@ -934,16 +934,16 @@ export const ChartSection = () => {
 
                                 <div className="space-y-1.5 text-xs">
                                     <label className="block text-[10px] font-medium" style={{ color: 'var(--text-muted)' }}>
-                                        Model Family (Apache-2.0 Live Safe)
+                                        Foundation Model Family
                                     </label>
                                     <select
                                         value={forecastModel}
                                         onChange={(e) => setForecastModel(e.target.value)}
                                         className="terminal-select w-full h-8 px-2 text-xs"
                                     >
-                                        <option value="chronos3">Amazon Chronos-3 (Quantiles + Text)</option>
-                                        <option value="timesfm">Google TimesFM 2.5 (200M Apache-2.0)</option>
-                                        <option value="ensemble">Ensemble (Chronos-3 + TimesFM · 4GB Safe)</option>
+                                        <option value="chronos3">Amazon Chronos-3 (Base 473M + Text)</option>
+                                        <option value="timesfm">Google TimesFM 3.0 (330M PyTorch)</option>
+                                        <option value="ensemble">Ensemble (Chronos-3 + TimesFM 3.0 · 4GB Safe)</option>
                                     </select>
                                 </div>
 
@@ -958,25 +958,24 @@ export const ChartSection = () => {
                                                 onChange={(e) => setChronosSize(e.target.value)}
                                                 className="terminal-select w-full h-7 px-1.5 text-[11px]"
                                             >
-                                                <option value="auto">Auto ({hwInfo?.recommended_chronos_size || 'small'})</option>
-                                                <option value="tiny">Tiny (25M · 150MB)</option>
-                                                <option value="mini">Mini (46M · 250MB)</option>
-                                                <option value="small">Small (156M · 4GB GPU)</option>
-                                                <option value="base">Base (473M · 1.4GB)</option>
+                                                <option value="auto">Auto ({hwInfo?.recommended_chronos_size || 'base'})</option>
+                                                <option value="base">Base (473M · 947MB)</option>
+                                                <option value="small">Small (156M · 311MB)</option>
+                                                <option value="mini">Mini (46M · 93MB)</option>
+                                                <option value="tiny">Tiny (25M · 50MB)</option>
                                             </select>
                                         </div>
                                     ) : (
                                         <div>
                                             <label className="block text-[10px] mb-1" style={{ color: 'var(--text-muted)' }}>
-                                                TimesFM Version
+                                                TimesFM Model
                                             </label>
                                             <select
                                                 value={timesfmVersion}
                                                 onChange={(e) => setTimesfmVersion(e.target.value)}
                                                 className="terminal-select w-full h-7 px-1.5 text-[11px]"
                                             >
-                                                <option value="2.5">2.5 (Apache-2.0 Live)</option>
-                                                <option value="3.0">3.0 (Research Only)</option>
+                                                <option value="3.0">TimesFM 3.0 (330M)</option>
                                             </select>
                                         </div>
                                     )}
