@@ -1,24 +1,23 @@
 /**
  * Trading Slice - WebSocket data and trading state
- * 
- * Supports both Crypto and Stocks markets via marketType toggle.
+ * Supports both Crypto and US Equities with jitter-free client symbol selection.
  */
 
 import { createSlice, createSelector } from '@reduxjs/toolkit';
 
 const initialState = {
-    // Connection
     connected: false,
     lastUpdate: null,
+    engineName: 'NautilusTrader-Hybrid',
 
-    // Market type: 'crypto' or 'stocks'
     marketType: 'crypto',
-    marketOpen: true,  // For stocks market hours
+    marketOpen: true,
 
-    // Global stats
     capital: 0,
     initialCapital: 0,
     totalPnl: 0,
+    realizedPnl: 0,
+    unrealizedPnl: 0,
     totalFees: 0,
     netPnl: 0,
     winRate: 0,
@@ -26,7 +25,6 @@ const initialState = {
     totalTrades: 0,
     openPositions: 0,
 
-    // Institutional risk & kill-switch telemetry
     grossExposure: 0,
     drawdownPct: 0,
     dailyPnlPct: 0,
@@ -34,20 +32,15 @@ const initialState = {
     maxDailyLossLimitPct: 3,
     killSwitchActive: false,
     killSwitchReason: '',
+    autoTradeEnabled: true,
     equityCurve: [],
 
-    // Rate limiting
     tradesInWindow: 0,
     canTrade: true,
     nextTradeIn: 0,
 
-    // Active symbol
     activeSymbol: 'BTCUSDT',
-
-    // Coins/Stocks data - keyed by symbol
     coins: {},
-
-    // Recent trades (all coins/stocks)
     trades: [],
 };
 
@@ -59,26 +52,40 @@ const tradingSlice = createSlice({
             state.connected = action.payload;
         },
 
-        // Main update from WebSocket
         updateFromWebSocket: (state, action) => {
             const data = action.payload;
+            if (!data) return;
 
             state.lastUpdate = data.timestamp;
-            state.connected = data.connected;
-            state.activeSymbol = data.active_symbol;
+            state.connected = Boolean(data.connected);
+            state.engineName = data.engine || state.engineName;
 
-            // Global stats
+            const nextCoins = data.coins || data.stocks || {};
+            state.coins = nextCoins;
+
+            // Preserve the user's chosen symbol if it exists in this market's feed
+            // so in-flight 1s broadcasts never snap the chart back to an older symbol.
+            const coinKeys = Object.keys(nextCoins);
+            if (!state.activeSymbol || !nextCoins[state.activeSymbol]) {
+                if (data.active_symbol && nextCoins[data.active_symbol]) {
+                    state.activeSymbol = data.active_symbol;
+                } else if (coinKeys.length > 0) {
+                    state.activeSymbol = coinKeys[0];
+                }
+            }
+
             state.capital = data.capital ?? state.capital;
             state.initialCapital = data.initial_capital ?? state.initialCapital;
-            state.totalPnl = data.total_pnl;
-            state.totalFees = data.total_fees;
-            state.netPnl = data.net_pnl;
-            state.winRate = data.win_rate;
+            state.totalPnl = data.total_pnl ?? 0;
+            state.realizedPnl = data.realized_pnl ?? 0;
+            state.unrealizedPnl = data.unrealized_pnl ?? 0;
+            state.totalFees = data.total_fees ?? 0;
+            state.netPnl = data.net_pnl ?? data.total_pnl ?? 0;
+            state.winRate = data.win_rate ?? 0;
             state.profitFactor = data.profit_factor ?? 0;
-            state.totalTrades = data.total_trades;
-            state.openPositions = data.open_positions;
+            state.totalTrades = data.total_trades ?? 0;
+            state.openPositions = data.open_positions ?? 0;
 
-            // Institutional risk telemetry
             state.grossExposure = data.gross_exposure ?? 0;
             state.drawdownPct = data.drawdown_pct ?? 0;
             state.dailyPnlPct = data.daily_pnl_pct ?? 0;
@@ -86,21 +93,15 @@ const tradingSlice = createSlice({
             state.maxDailyLossLimitPct = data.max_daily_loss_limit_pct ?? 3;
             state.killSwitchActive = Boolean(data.kill_switch_active);
             state.killSwitchReason = data.kill_switch_reason || '';
+            state.autoTradeEnabled = data.auto_trade_enabled !== undefined ? Boolean(data.auto_trade_enabled) : true;
             state.equityCurve = data.equity_curve || [];
 
-            // Rate limiting
-            state.tradesInWindow = data.trades_in_window;
-            state.canTrade = data.can_trade;
-            state.nextTradeIn = data.next_trade_in;
-
-            // Market status (for stocks)
+            state.tradesInWindow = data.trades_in_window ?? 0;
+            state.canTrade = data.can_trade ?? true;
+            state.nextTradeIn = data.next_trade_in ?? 0;
             state.marketOpen = data.market_open ?? true;
 
-            // Coins/Stocks - handle both 'coins' and 'stocks' keys from server
-            state.coins = data.coins || data.stocks || {};
-
-            // Trades
-            state.trades = data.trades;
+            state.trades = data.trades || [];
         },
 
         setActiveSymbol: (state, action) => {
@@ -109,7 +110,6 @@ const tradingSlice = createSlice({
 
         setMarketType: (state, action) => {
             state.marketType = action.payload;
-            // Reset state when switching markets
             state.connected = false;
             state.coins = {};
             state.trades = [];
@@ -125,7 +125,6 @@ export const {
     setMarketType,
 } = tradingSlice.actions;
 
-// Base selectors (simple property access - no memoization needed)
 export const selectConnected = (state) => state.trading.connected;
 export const selectActiveSymbol = (state) => state.trading.activeSymbol;
 export const selectCoins = (state) => state.trading.coins;
@@ -133,11 +132,21 @@ export const selectTrades = (state) => state.trading.trades;
 export const selectMarketType = (state) => state.trading.marketType;
 export const selectMarketOpen = (state) => state.trading.marketOpen;
 
-// Memoized selectors (return derived/computed values)
 export const selectActiveCoinData = createSelector(
     [selectActiveSymbol, selectCoins],
     (symbol, coins) => coins[symbol] || {}
 );
+
+export const selectAllPositions = createSelector([selectCoins], (coins) => {
+    const list = [];
+    for (const [sym, data] of Object.entries(coins || {})) {
+        const positions = data?.positions || [];
+        for (const p of positions) {
+            list.push({ ...p, symbol: p.symbol || sym, current_price: data.price || 0 });
+        }
+    }
+    return list;
+});
 
 export const selectGlobalStats = createSelector(
     [(state) => state.trading],
@@ -145,6 +154,8 @@ export const selectGlobalStats = createSelector(
         capital: trading.capital,
         initialCapital: trading.initialCapital,
         totalPnl: trading.totalPnl,
+        realizedPnl: trading.realizedPnl,
+        unrealizedPnl: trading.unrealizedPnl,
         totalFees: trading.totalFees,
         netPnl: trading.netPnl,
         winRate: trading.winRate,
@@ -158,12 +169,14 @@ export const selectGlobalStats = createSelector(
         maxDailyLossLimitPct: trading.maxDailyLossLimitPct,
         killSwitchActive: trading.killSwitchActive,
         killSwitchReason: trading.killSwitchReason,
+        autoTradeEnabled: trading.autoTradeEnabled,
         equityCurve: trading.equityCurve,
         tradesInWindow: trading.tradesInWindow,
         canTrade: trading.canTrade,
         nextTradeIn: trading.nextTradeIn,
+        lastUpdate: trading.lastUpdate,
+        engineName: trading.engineName,
     })
 );
 
 export default tradingSlice.reducer;
-

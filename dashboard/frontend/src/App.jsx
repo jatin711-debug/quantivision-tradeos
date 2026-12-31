@@ -1,114 +1,141 @@
 /**
- * TradeEngine Dashboard - Main Application
- * 
- * Professional trading terminal with:
- * - Left sidebar navigation
- * - Top navbar with market tabs
- * - Main chart area
- * - Right sidebar with widgets
- * - Dark/Light theme support
+ * Nautilus Terminal — Main Application Shell
+ * Flexible multi-view institutional workspace with collapsible inspector & blotter.
  */
 
 import { useState, useEffect } from 'react';
 import { useSelector, useDispatch } from 'react-redux';
-import { Activity } from 'lucide-react';
+import { Activity, ChevronDown, ChevronUp, Columns2, Layers, History, Cpu } from 'lucide-react';
 import { useWebSocket } from './hooks/useWebSocket';
 
-// Redux
 import {
     selectConnected,
     selectActiveSymbol,
     selectActiveCoinData,
     selectCoins,
-    selectGlobalStats,
+    selectAllPositions,
     selectTrades,
     selectMarketType,
 } from './store/tradingSlice';
 import { selectTheme, setTheme } from './store/themeSlice';
+import {
+    selectRightDrawerOpen,
+    setRightDrawerOpen,
+    selectBottomPanelCollapsed,
+    toggleBottomPanel,
+    selectBottomTab,
+    setBottomTab,
+} from './store/uiSlice';
 
-// Layout Components
 import { Navbar } from './components/layout/Navbar';
 import { Sidebar } from './components/layout/Sidebar';
+import { CommandPalette } from './components/CommandPalette';
 
-// Trading Components
 import { ChartSection } from './components/ChartSection';
 import { PositionsPanel } from './components/PositionsPanel';
 import { TradeHistory } from './components/TradeHistory';
 import { CoinTabs } from './components/CoinTabs';
 
-// Widget Components
 import { AccountCard } from './components/widgets/AccountCard';
 import { SignalPanel } from './components/widgets/SignalPanel';
 import { QuickTrade } from './components/widgets/QuickTrade';
 import { WatchlistWidget } from './components/widgets/WatchlistWidget';
 import { AnalyticsWidget } from './components/widgets/AnalyticsWidget';
 import { RiskKillSwitchWidget } from './components/widgets/RiskKillSwitchWidget';
-import { BacktestLabView } from './components/BacktestLabView';
 
-// Unified NautilusTrader WebSocket URLs (single backend serves both markets)
+import { BacktestLabView } from './components/BacktestLabView';
+import { MarketsView } from './components/views/MarketsView';
+import { PositionsView } from './components/views/PositionsView';
+import { BlotterView } from './components/views/BlotterView';
+import { AnalyticsView } from './components/views/AnalyticsView';
+import { SettingsView } from './components/views/SettingsView';
+
 const WS_URLS = {
     crypto: 'ws://localhost:8000/ws/crypto',
     stocks: 'ws://localhost:8000/ws/stocks',
 };
 
+const InlineIndicatorStrip = ({ coinData }) => {
+    const ind = coinData?.indicators || {};
+    const fields = [
+        ['EMA 9', ind.ema_9], ['EMA 21', ind.ema_21], ['EMA 50', ind.ema_50],
+        ['VWAP', ind.vwap], ['RSI 14', ind.rsi_14], ['MACD', ind.macd],
+        ['ATR 14', ind.atr_14], ['BB Upper', ind.bb_upper], ['BB Lower', ind.bb_lower],
+        ['Stoch %K', ind.stoch_k], ['CCI 20', ind.cci_20], ['Vol Ratio', ind.vol_ratio],
+    ];
+    return (
+        <div className="surface-panel h-full overflow-auto p-2.5">
+            <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2">
+                {fields.map(([label, raw]) => {
+                    const num = Number(raw);
+                    const hasVal = raw !== undefined && raw !== null && Number.isFinite(num);
+                    return (
+                        <div key={label} className="surface-subtle px-2.5 py-2">
+                            <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{label}</div>
+                            <div className="font-mono text-xs font-semibold mt-0.5">
+                                {!hasVal ? '--' : Math.abs(num) >= 100 ? num.toFixed(2) : num.toFixed(4)}
+                            </div>
+                        </div>
+                    );
+                })}
+            </div>
+        </div>
+    );
+};
+
 function App() {
     const dispatch = useDispatch();
-
-    // Theme
     const theme = useSelector(selectTheme);
-
-    // Apply theme on mount and changes
-    useEffect(() => {
-        document.documentElement.setAttribute('data-theme', theme);
-    }, [theme]);
-
-    // Active view for sidebar
     const [activeView, setActiveView] = useState('dashboard');
 
-    // Redux state
     const marketType = useSelector(selectMarketType);
     const connected = useSelector(selectConnected);
     const activeSymbol = useSelector(selectActiveSymbol);
     const activeCoinData = useSelector(selectActiveCoinData);
     const coins = useSelector(selectCoins);
-    const globalStats = useSelector(selectGlobalStats);
+    const allPositions = useSelector(selectAllPositions);
     const trades = useSelector(selectTrades);
 
-    // WebSocket
-    const wsUrl = WS_URLS[marketType];
-    const { sendMessage } = useWebSocket(wsUrl);
+    const rightDrawerOpen = useSelector(selectRightDrawerOpen);
+    const bottomCollapsed = useSelector(selectBottomPanelCollapsed);
+    const bottomTab = useSelector(selectBottomTab);
 
-    // Loading state (allow jumping straight into Backtest Lab even before live WS connects)
-    if (activeView !== 'backtest' && (!connected || Object.keys(coins).length === 0)) {
+    useEffect(() => {
+        document.documentElement.setAttribute('data-theme', theme);
+    }, [theme]);
+
+    const { sendMessage } = useWebSocket(WS_URLS[marketType]);
+
+    // Allow jumping straight into Backtest Lab or Settings even before live feed finishes preloading
+    const needsLiveFeed = !['backtest', 'settings'].includes(activeView);
+    if (needsLiveFeed && (!connected || Object.keys(coins).length === 0)) {
         return (
-            <div className="min-h-screen flex items-center justify-center"
-                style={{ background: 'var(--bg-primary)' }}>
-                <div className="flex flex-col items-center gap-4">
-                    <div className="relative">
-                        <Activity className="w-16 h-16" style={{ color: 'var(--accent-primary)' }} />
-                        <div className="absolute inset-0 animate-ping">
-                            <Activity className="w-16 h-16 opacity-30" style={{ color: 'var(--accent-primary)' }} />
-                        </div>
+            <div
+                className="min-h-screen flex items-center justify-center p-6"
+                style={{ background: 'var(--bg-canvas)' }}
+            >
+                <div className="surface-panel p-8 max-w-md w-full text-center space-y-5">
+                    <div
+                        className="w-12 h-12 rounded-xl mx-auto flex items-center justify-center"
+                        style={{ background: 'var(--bg-active)', color: 'var(--accent-primary)' }}
+                    >
+                        <Activity className="w-6 h-6 animate-pulse" />
                     </div>
-                    <div className="text-center">
-                        <h2 className="text-xl font-bold mb-2">NautilusTrader Hybrid Engine</h2>
-                        <p style={{ color: 'var(--text-muted)' }}>
-                            Connecting to {marketType === 'stocks' ? 'US Equities' : 'Crypto'} Engine (ws://localhost:8000)...
+                    <div>
+                        <h2 className="text-base font-semibold">NautilusTrader Hybrid Engine</h2>
+                        <p className="text-xs mt-1" style={{ color: 'var(--text-muted)' }}>
+                            Connecting to {marketType === 'stocks' ? 'US Equities' : 'Crypto'} stream on localhost:8000...
                         </p>
                     </div>
-
-                    <div className="flex items-center gap-3 mt-4">
-                        <button
-                            onClick={() => setActiveView('backtest')}
-                            className="btn btn-primary"
-                        >
+                    <div className="flex items-center justify-center gap-2">
+                        <button onClick={() => setActiveView('backtest')} className="btn btn-primary">
                             Open Backtest Lab
                         </button>
                         <button
                             onClick={() => dispatch(setTheme(theme === 'dark' ? 'light' : 'dark'))}
                             className="btn btn-ghost"
                         >
-                            Switch to {theme === 'dark' ? 'Light' : 'Dark'} Mode
+                            {theme === 'dark' ? 'Light Mode' : 'Dark Mode'}
                         </button>
                     </div>
                 </div>
@@ -116,25 +143,31 @@ function App() {
         );
     }
 
-    return (
-        <div className="dashboard-grid">
-            {/* Top Navbar */}
-            <Navbar />
-
-            {/* Left Sidebar */}
-            <Sidebar activeView={activeView} onViewChange={setActiveView} />
-
-            {/* Main Content Area */}
-            <main className="overflow-hidden" style={{
-                background: 'var(--bg-primary)',
-                padding: '12px',
-            }}>
-                {activeView === 'backtest' ? (
-                    <BacktestLabView />
-                ) : (
-                    <div style={{ height: '100%', display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                        {/* Asset Tabs - Fixed height */}
-                        <div style={{ flex: '0 0 auto' }}>
+    const renderMainContent = () => {
+        switch (activeView) {
+            case 'backtest':
+                return <BacktestLabView />;
+            case 'watchlist':
+                return (
+                    <MarketsView
+                        sendMessage={sendMessage}
+                        onOpenChart={() => setActiveView('dashboard')}
+                    />
+                );
+            case 'positions':
+                return <PositionsView sendMessage={sendMessage} />;
+            case 'history':
+                return <BlotterView />;
+            case 'analytics':
+                return <AnalyticsView />;
+            case 'settings':
+                return <SettingsView sendMessage={sendMessage} />;
+            case 'dashboard':
+            default:
+                return (
+                    <div className="h-full flex flex-col gap-2.5 min-h-0">
+                        {/* Single-row Live Instrument Strip */}
+                        <div className="shrink-0">
                             <CoinTabs
                                 coins={Object.keys(coins)}
                                 activeSymbol={activeSymbol}
@@ -144,46 +177,137 @@ function App() {
                             />
                         </div>
 
-                        {/* Chart - Takes remaining space minus bottom panels */}
-                        <div style={{ flex: '1 1 auto', minHeight: '250px', overflow: 'hidden' }}>
-                            <ChartSection sendMessage={sendMessage} />
+                        {/* Primary Chart Canvas — always gets priority vertical space */}
+                        <div className="flex-1 min-h-0 overflow-hidden">
+                            <ChartSection />
                         </div>
 
-                        {/* Positions & History - Fixed 240px height */}
-                        <div style={{
-                            flex: '0 0 240px',
-                            display: 'grid',
-                            gridTemplateColumns: '1fr 1fr',
-                            gap: '12px',
-                        }}>
-                            <PositionsPanel
-                                activeCoinData={activeCoinData}
-                                tradeStats={{
-                                    trades_in_window: globalStats.tradesInWindow,
-                                    total_fees: globalStats.totalFees,
+                        {/* Flexible, Collapsible Bottom Blotter */}
+                        <div
+                            className="shrink-0 flex flex-col min-h-0 transition-all"
+                            style={{ height: bottomCollapsed ? '34px' : '196px' }}
+                        >
+                            {/* Blotter Control Bar */}
+                            <div
+                                className="flex items-center justify-between px-2.5 h-[34px] rounded-t-lg shrink-0"
+                                style={{
+                                    background: 'var(--bg-secondary)',
+                                    border: '1px solid var(--border-default)',
+                                    borderBottom: bottomCollapsed ? '1px solid var(--border-default)' : 'none',
+                                    borderRadius: bottomCollapsed ? '8px' : '8px 8px 0 0',
                                 }}
-                            />
-                            <TradeHistory trades={trades} />
+                            >
+                                <div className="flex items-center gap-1">
+                                    {[
+                                        { id: 'split', label: 'Split', icon: Columns2 },
+                                        { id: 'positions', label: `Positions (${allPositions.length})`, icon: Layers },
+                                        { id: 'history', label: `Executions (${trades.length})`, icon: History },
+                                        { id: 'indicators', label: 'Indicators', icon: Cpu },
+                                    ].map((t) => {
+                                        const Icon = t.icon;
+                                        const isActive = !bottomCollapsed && bottomTab === t.id;
+                                        return (
+                                            <button
+                                                key={t.id}
+                                                onClick={() => dispatch(setBottomTab(t.id))}
+                                                className="flex items-center gap-1.5 px-2 py-1 rounded text-[11px] font-medium transition-colors"
+                                                style={{
+                                                    background: isActive ? 'var(--bg-elevated)' : 'transparent',
+                                                    color: isActive ? 'var(--text-primary)' : 'var(--text-muted)',
+                                                }}
+                                            >
+                                                <Icon className="w-3 h-3" />
+                                                <span>{t.label}</span>
+                                            </button>
+                                        );
+                                    })}
+                                </div>
+
+                                <button
+                                    onClick={() => dispatch(toggleBottomPanel())}
+                                    className="flex items-center gap-1 px-2 py-0.5 rounded text-[11px] hover:bg-white/5"
+                                    style={{ color: 'var(--text-muted)' }}
+                                    title={bottomCollapsed ? 'Expand blotter' : 'Collapse blotter to maximize chart'}
+                                >
+                                    {bottomCollapsed ? (
+                                        <>
+                                            <ChevronUp className="w-3.5 h-3.5" />
+                                            <span className="hidden sm:inline">Expand</span>
+                                        </>
+                                    ) : (
+                                        <>
+                                            <ChevronDown className="w-3.5 h-3.5" />
+                                            <span className="hidden sm:inline">Collapse</span>
+                                        </>
+                                    )}
+                                </button>
+                            </div>
+
+                            {/* Blotter Content */}
+                            {!bottomCollapsed && (
+                                <div className="flex-1 min-h-0 pt-1.5">
+                                    {bottomTab === 'split' && (
+                                        <div className="h-full grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                                            <PositionsPanel sendMessage={sendMessage} compact />
+                                            <TradeHistory trades={trades} compact />
+                                        </div>
+                                    )}
+                                    {bottomTab === 'positions' && (
+                                        <PositionsPanel sendMessage={sendMessage} compact />
+                                    )}
+                                    {bottomTab === 'history' && (
+                                        <TradeHistory trades={trades} compact limit={50} />
+                                    )}
+                                    {bottomTab === 'indicators' && (
+                                        <InlineIndicatorStrip coinData={activeCoinData} />
+                                    )}
+                                </div>
+                            )}
                         </div>
                     </div>
-                )}
-            </main>
+                );
+        }
+    };
 
-            {/* Right Sidebar - Widgets */}
-            <aside className="right-sidebar overflow-y-auto" style={{
-                background: 'var(--bg-secondary)',
-                borderLeft: '1px solid var(--border-default)',
-                padding: '12px',
-            }}>
-                <div className="space-y-3">
-                    <RiskKillSwitchWidget sendMessage={sendMessage} />
-                    <AccountCard />
-                    <SignalPanel />
-                    <QuickTrade sendMessage={sendMessage} />
-                    <WatchlistWidget sendMessage={sendMessage} />
-                    <AnalyticsWidget />
-                </div>
-            </aside>
+    const showInspector = rightDrawerOpen && activeView === 'dashboard';
+
+    return (
+        <div className="terminal-shell">
+            <Navbar activeView={activeView} onViewChange={setActiveView} />
+            <Sidebar
+                activeView={activeView}
+                onViewChange={setActiveView}
+                sendMessage={sendMessage}
+            />
+
+            <div className="terminal-body">
+                <main className="terminal-main p-2.5">
+                    {renderMainContent()}
+                </main>
+
+                {/* Mobile/Narrow Overlay Backdrop when Inspector Drawer is open */}
+                {showInspector && (
+                    <div
+                        className="fixed inset-0 z-30 lg:hidden"
+                        style={{ background: 'rgba(0, 0, 0, 0.45)' }}
+                        onClick={() => dispatch(setRightDrawerOpen(false))}
+                    />
+                )}
+
+                {/* Collapsible Right Inspector Rail */}
+                {showInspector && (
+                    <aside className="terminal-inspector p-2.5 space-y-2.5">
+                        <QuickTrade sendMessage={sendMessage} />
+                        <RiskKillSwitchWidget sendMessage={sendMessage} />
+                        <AccountCard />
+                        <SignalPanel sendMessage={sendMessage} />
+                        <WatchlistWidget sendMessage={sendMessage} />
+                        <AnalyticsWidget />
+                    </aside>
+                )}
+            </div>
+
+            <CommandPalette sendMessage={sendMessage} onViewChange={setActiveView} />
         </div>
     );
 }

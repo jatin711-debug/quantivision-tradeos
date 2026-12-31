@@ -1,10 +1,9 @@
 /**
- * Institutional Risk Guardrails & Emergency Kill Switch Widget.
+ * RiskKillSwitchWidget — Institutional Drawdown Guardrails & Emergency Flatten
  */
 
 import { useSelector } from 'react-redux';
 import { ShieldAlert, ShieldCheck, OctagonAlert, RotateCcw } from 'lucide-react';
-import { Card } from '../ui';
 import { selectGlobalStats, selectMarketType } from '../../store/tradingSlice';
 
 export const RiskKillSwitchWidget = ({ sendMessage }) => {
@@ -20,7 +19,7 @@ export const RiskKillSwitchWidget = ({ sendMessage }) => {
     const handleTriggerKill = () => {
         sendMessage?.({
             action: 'kill_switch',
-            reason: `Manual Dashboard Kill Switch (${marketType})`,
+            reason: `Manual Kill Switch (${marketType})`,
         });
     };
 
@@ -29,85 +28,97 @@ export const RiskKillSwitchWidget = ({ sendMessage }) => {
     };
 
     return (
-        <Card className="p-3">
-            <div className="flex items-center justify-between mb-2">
-                <div className="flex items-center gap-2">
+        <div className="surface-panel">
+            <div className="panel-header">
+                <div className="flex items-center gap-1.5">
                     {killActive ? (
-                        <ShieldAlert className="w-4 h-4 text-red-400" />
+                        <ShieldAlert className="w-3.5 h-3.5" style={{ color: 'var(--accent-danger)' }} />
                     ) : (
-                        <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                        <ShieldCheck className="w-3.5 h-3.5" style={{ color: 'var(--accent-success)' }} />
                     )}
-                    <span className="text-xs font-semibold uppercase tracking-wider">
-                        Risk Guardrails
-                    </span>
+                    <span className="panel-title">Risk Guardrails</span>
                 </div>
-                <span
-                    className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                        killActive
-                            ? 'bg-red-500/20 text-red-400'
-                            : 'bg-emerald-500/20 text-emerald-400'
-                    }`}
-                >
+                <span className={`pill ${killActive ? 'pill-danger' : 'pill-success'}`}>
                     {killActive ? 'HALTED' : 'ARMED'}
                 </span>
             </div>
 
-            {killActive && stats.killSwitchReason && (
-                <div className="mb-2 p-2 rounded text-[11px] bg-red-500/15 text-red-300 border border-red-500/30">
-                    {stats.killSwitchReason}
-                </div>
-            )}
-
-            {/* Drawdown bar */}
-            <div className="mb-2">
-                <div className="flex justify-between text-[11px] mb-1">
-                    <span style={{ color: 'var(--text-muted)' }}>Drawdown</span>
-                    <span className={ddPct >= maxDd * 0.7 ? 'text-red-400 font-semibold' : ''}>
-                        {ddPct.toFixed(2)}% / {maxDd.toFixed(1)}%
-                    </span>
-                </div>
-                <div className="w-full h-1.5 rounded-full overflow-hidden bg-slate-800">
+            <div className="p-3 space-y-2.5">
+                {killActive && stats.killSwitchReason && (
                     <div
-                        className={`h-full transition-all ${
-                            ddRatio > 75 ? 'bg-red-500' : ddRatio > 40 ? 'bg-amber-400' : 'bg-emerald-400'
-                        }`}
-                        style={{ width: `${ddRatio}%` }}
-                    />
-                </div>
-            </div>
+                        className="px-2.5 py-1.5 rounded text-[11px]"
+                        style={{
+                            background: 'var(--accent-danger-soft)',
+                            color: 'var(--accent-danger)',
+                        }}
+                    >
+                        {stats.killSwitchReason}
+                    </div>
+                )}
 
-            <div className="grid grid-cols-2 gap-2 text-[11px] mb-3">
-                <div className="p-2 rounded" style={{ background: 'var(--bg-primary)' }}>
-                    <div style={{ color: 'var(--text-muted)' }}>Daily P&L</div>
-                    <div className={`font-semibold ${dailyPct >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
-                        {dailyPct >= 0 ? '+' : ''}{dailyPct.toFixed(2)}%
+                {/* Drawdown Progress */}
+                <div>
+                    <div className="flex justify-between text-[11px] mb-1">
+                        <span style={{ color: 'var(--text-muted)' }}>Max Drawdown</span>
+                        <span className="font-mono font-semibold">
+                            {ddPct.toFixed(2)}% / {maxDd.toFixed(1)}%
+                        </span>
+                    </div>
+                    <div
+                        className="w-full h-1.5 rounded-full overflow-hidden"
+                        style={{ background: 'var(--bg-tertiary)' }}
+                    >
+                        <div
+                            className="h-full transition-all"
+                            style={{
+                                width: `${Math.max(ddRatio, 1)}%`,
+                                background:
+                                    ddRatio > 75
+                                        ? 'var(--accent-danger)'
+                                        : ddRatio > 40
+                                            ? 'var(--accent-warning)'
+                                            : 'var(--accent-success)',
+                            }}
+                        />
                     </div>
                 </div>
-                <div className="p-2 rounded" style={{ background: 'var(--bg-primary)' }}>
-                    <div style={{ color: 'var(--text-muted)' }}>Gross Exposure</div>
-                    <div className="font-semibold">
-                        ${(stats.grossExposure ?? 0).toLocaleString(undefined, { maximumFractionDigits: 0 })}
+
+                {/* Daily P&L & Exposure */}
+                <div className="grid grid-cols-2 gap-2 text-[11px]">
+                    <div className="surface-subtle p-2">
+                        <div style={{ color: 'var(--text-muted)' }}>Daily P&amp;L</div>
+                        <div className={`font-mono font-semibold mt-0.5 ${dailyPct >= 0 ? 'price-up' : 'price-down'}`}>
+                            {dailyPct >= 0 ? '+' : ''}{dailyPct.toFixed(2)}%
+                        </div>
+                    </div>
+                    <div className="surface-subtle p-2">
+                        <div style={{ color: 'var(--text-muted)' }}>Gross Exposure</div>
+                        <div className="font-mono font-semibold mt-0.5">
+                            ${(stats.grossExposure ?? 0).toLocaleString(undefined, { maximumFractionDigits: 0 })}
+                        </div>
                     </div>
                 </div>
-            </div>
 
-            {killActive ? (
-                <button
-                    onClick={handleResetKill}
-                    className="w-full py-1.5 px-3 rounded text-xs font-semibold flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-500 text-white transition"
-                >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    Reset Kill Switch &amp; Resume
-                </button>
-            ) : (
-                <button
-                    onClick={handleTriggerKill}
-                    className="w-full py-1.5 px-3 rounded text-xs font-semibold flex items-center justify-center gap-1.5 bg-red-600/90 hover:bg-red-500 text-white transition"
-                >
-                    <OctagonAlert className="w-3.5 h-3.5" />
-                    Emergency Kill Switch (Flatten)
-                </button>
-            )}
-        </Card>
+                {killActive ? (
+                    <button onClick={handleResetKill} className="btn btn-success w-full py-1.5 text-xs">
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        Reset &amp; Resume Trading
+                    </button>
+                ) : (
+                    <button
+                        onClick={handleTriggerKill}
+                        className="btn w-full py-1.5 text-xs"
+                        style={{
+                            background: 'var(--accent-danger-soft)',
+                            color: 'var(--accent-danger)',
+                            border: '1px solid rgba(244, 63, 94, 0.28)',
+                        }}
+                    >
+                        <OctagonAlert className="w-3.5 h-3.5" />
+                        Emergency Kill Switch
+                    </button>
+                )}
+            </div>
+        </div>
     );
 };

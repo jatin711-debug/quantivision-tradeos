@@ -1,28 +1,38 @@
 /**
- * Navbar Component - Top navigation bar
+ * Navbar — Compact 48px Institutional Command Bar
  */
 
 import { useSelector, useDispatch } from 'react-redux';
 import {
-    Activity,
     Search,
     Settings,
     Sun,
     Moon,
-    Bitcoin,
-    TrendingUp,
-    Wifi,
-    WifiOff,
+    PanelRight,
+    PanelRightClose,
+    ShieldAlert,
 } from 'lucide-react';
 import { toggleTheme, selectTheme } from '../../store/themeSlice';
-import { selectMarketType, selectConnected, selectGlobalStats, setMarketType } from '../../store/tradingSlice';
+import {
+    selectMarketType,
+    selectConnected,
+    selectGlobalStats,
+    setMarketType,
+} from '../../store/tradingSlice';
+import {
+    selectRightDrawerOpen,
+    toggleRightDrawer,
+    setCommandPaletteOpen,
+} from '../../store/uiSlice';
+import { formatSignedCurrency, formatCurrency } from '../ui';
 
-export const Navbar = () => {
+export const Navbar = ({ activeView, onViewChange }) => {
     const dispatch = useDispatch();
     const theme = useSelector(selectTheme);
     const marketType = useSelector(selectMarketType);
     const connected = useSelector(selectConnected);
-    const globalStats = useSelector(selectGlobalStats);
+    const stats = useSelector(selectGlobalStats);
+    const rightDrawerOpen = useSelector(selectRightDrawerOpen);
 
     const handleMarketSwitch = (type) => {
         if (type !== marketType) {
@@ -30,84 +40,196 @@ export const Navbar = () => {
         }
     };
 
-    const handleThemeToggle = () => {
-        dispatch(toggleTheme());
-    };
-
-    const netPnl = globalStats?.netPnl || 0;
+    const netPnl = stats?.netPnl || 0;
+    const capital = stats?.capital || 0;
     const isProfit = netPnl >= 0;
 
     return (
-        <nav className="navbar">
-            {/* Brand */}
-            <div className="navbar-brand">
-                <Activity className="w-7 h-7" style={{ color: '#3b82f6' }} />
-                <span>TradeEngine</span>
-            </div>
+        <header className="navbar">
+            {/* Brand + Market Switch */}
+            <div className="flex items-center gap-3 min-w-0">
+                <button
+                    onClick={() => onViewChange?.('dashboard')}
+                    className="flex items-center gap-2 shrink-0 text-left group"
+                    title="Nautilus Terminal"
+                >
+                    <div
+                        className="w-7 h-7 rounded-md flex items-center justify-center font-mono font-bold text-xs tracking-tighter"
+                        style={{
+                            background: 'var(--accent-primary)',
+                            color: '#ffffff',
+                        }}
+                    >
+                        NT
+                    </div>
+                    <div className="hidden sm:flex flex-col leading-none">
+                        <span className="text-[13px] font-semibold tracking-tight" style={{ color: 'var(--text-primary)' }}>
+                            Nautilus
+                        </span>
+                        <span className="text-[9px] font-mono uppercase tracking-[0.14em]" style={{ color: 'var(--text-muted)' }}>
+                            Terminal
+                        </span>
+                    </div>
+                </button>
 
-            {/* Center - Market Type Tabs */}
-            <div className="navbar-center">
-                <div className="tab-group">
+                <div className="h-4 w-px hidden sm:block" style={{ background: 'var(--border-default)' }} />
+
+                {/* Venue Switcher */}
+                <div className="segmented-control">
                     <button
                         onClick={() => handleMarketSwitch('crypto')}
-                        className={`tab crypto ${marketType === 'crypto' ? 'active' : ''}`}
+                        className={`segmented-btn ${marketType === 'crypto' ? 'active' : ''}`}
                     >
-                        <Bitcoin className="w-4 h-4" />
+                        <span
+                            className="w-1.5 h-1.5 rounded-full"
+                            style={{ background: marketType === 'crypto' ? '#f59e0b' : 'var(--text-muted)' }}
+                        />
                         Crypto
                     </button>
                     <button
                         onClick={() => handleMarketSwitch('stocks')}
-                        className={`tab stocks ${marketType === 'stocks' ? 'active' : ''}`}
+                        className={`segmented-btn ${marketType === 'stocks' ? 'active' : ''}`}
                     >
-                        <TrendingUp className="w-4 h-4" />
-                        Stocks
+                        <span
+                            className="w-1.5 h-1.5 rounded-full"
+                            style={{ background: marketType === 'stocks' ? '#10b981' : 'var(--text-muted)' }}
+                        />
+                        Equities
                     </button>
                 </div>
+
+                {/* Quick Command Search */}
+                <button
+                    onClick={() => dispatch(setCommandPaletteOpen(true))}
+                    className="hidden md:flex items-center gap-2 px-2.5 h-7 rounded-md text-xs transition-colors"
+                    style={{
+                        background: 'var(--bg-tertiary)',
+                        border: '1px solid var(--border-subtle)',
+                        color: 'var(--text-muted)',
+                    }}
+                    title="Search symbols or views (Ctrl+K)"
+                >
+                    <Search className="w-3.5 h-3.5" />
+                    <span>Jump to symbol...</span>
+                    <kbd
+                        className="ml-2 px-1 py-0.5 text-[10px] font-mono rounded"
+                        style={{
+                            background: 'var(--bg-secondary)',
+                            border: '1px solid var(--border-default)',
+                            color: 'var(--text-secondary)',
+                        }}
+                    >
+                        Ctrl K
+                    </kbd>
+                </button>
             </div>
 
-            {/* Right side */}
-            <div className="navbar-right">
-                {/* Search (future) */}
-                <button className="btn btn-icon btn-ghost" title="Search">
-                    <Search className="w-4 h-4" />
+            {/* Right Telemetry & Actions */}
+            <div className="flex items-center gap-2 shrink-0">
+                {/* Mobile Search Button */}
+                <button
+                    onClick={() => dispatch(setCommandPaletteOpen(true))}
+                    className="md:hidden btn btn-icon btn-ghost"
+                    title="Search (Ctrl+K)"
+                >
+                    <Search className="w-3.5 h-3.5" />
                 </button>
 
-                {/* P&L Display */}
-                <div className="flex items-center gap-3 px-4 py-2 rounded-lg"
-                    style={{ background: 'var(--bg-tertiary)' }}>
-                    <span className="text-sm" style={{ color: 'var(--text-muted)' }}>P&L</span>
-                    <span className={`price-change font-mono font-bold ${isProfit ? 'price-up' : 'price-down'}`}>
-                        {isProfit ? '+' : ''}{netPnl.toFixed(2)}
-                    </span>
+                {/* Kill-Switch Alert Pill */}
+                {stats.killSwitchActive && (
+                    <button
+                        onClick={() => onViewChange?.('positions')}
+                        className="pill pill-danger cursor-pointer"
+                        title={stats.killSwitchReason || 'Trading Halted'}
+                    >
+                        <ShieldAlert className="w-3 h-3" />
+                        <span>HALTED</span>
+                    </button>
+                )}
+
+                {/* Equity + P&L Strip */}
+                <div
+                    className="flex items-center gap-3 px-2.5 h-7 rounded-md text-xs"
+                    style={{
+                        background: 'var(--bg-tertiary)',
+                        border: '1px solid var(--border-subtle)',
+                    }}
+                >
+                    <div className="hidden lg:flex items-center gap-1.5">
+                        <span className="text-[10px] uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                            Equity
+                        </span>
+                        <span className="font-mono font-semibold" style={{ color: 'var(--text-primary)' }}>
+                            {formatCurrency(capital)}
+                        </span>
+                    </div>
+                    <div className="hidden lg:block h-3 w-px" style={{ background: 'var(--border-default)' }} />
+                    <div className="flex items-center gap-1.5">
+                        <span className="text-[10px] uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                            P&amp;L
+                        </span>
+                        <span className={`font-mono font-semibold ${isProfit ? 'price-up' : 'price-down'}`}>
+                            {formatSignedCurrency(netPnl)}
+                        </span>
+                    </div>
                 </div>
 
-                {/* Connection Status */}
-                <div className="flex items-center gap-2">
-                    {connected ? (
-                        <Wifi className="w-4 h-4" style={{ color: 'var(--accent-success)' }} />
-                    ) : (
-                        <WifiOff className="w-4 h-4" style={{ color: 'var(--accent-danger)' }} />
-                    )}
+                {/* Live Feed Dot */}
+                <div
+                    className="flex items-center gap-1.5 px-2 h-7 rounded-md text-[11px] font-medium"
+                    style={{
+                        background: connected ? 'var(--accent-success-soft)' : 'var(--accent-danger-soft)',
+                        color: connected ? 'var(--accent-success)' : 'var(--accent-danger)',
+                    }}
+                    title={connected ? 'WebSocket feed connected' : 'Reconnecting to backend...'}
+                >
+                    <span
+                        className={`w-1.5 h-1.5 rounded-full ${connected ? 'animate-pulse' : ''}`}
+                        style={{ background: connected ? 'var(--accent-success)' : 'var(--accent-danger)' }}
+                    />
+                    <span className="hidden sm:inline">{connected ? 'LIVE' : 'OFFLINE'}</span>
                 </div>
 
                 {/* Theme Toggle */}
                 <button
-                    onClick={handleThemeToggle}
+                    onClick={() => dispatch(toggleTheme())}
                     className="btn btn-icon btn-ghost"
-                    title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
+                    title={`Switch to ${theme === 'dark' ? 'Light' : 'Dark'} mode`}
                 >
-                    {theme === 'dark' ? (
-                        <Sun className="w-4 h-4" />
-                    ) : (
-                        <Moon className="w-4 h-4" />
-                    )}
+                    {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
                 </button>
 
-                {/* Settings */}
-                <button className="btn btn-icon btn-ghost" title="Settings">
-                    <Settings className="w-4 h-4" />
+                {/* Settings Shortcut */}
+                <button
+                    onClick={() => onViewChange?.('settings')}
+                    className={`btn btn-icon btn-ghost ${activeView === 'settings' ? 'text-blue-400' : ''}`}
+                    title="Brokers & Settings"
+                >
+                    <Settings className="w-3.5 h-3.5" />
+                </button>
+
+                {/* Flexible Inspector Rail Toggle */}
+                <button
+                    onClick={() => dispatch(toggleRightDrawer())}
+                    className="btn btn-icon btn-ghost"
+                    style={
+                        rightDrawerOpen
+                            ? {
+                                  background: 'var(--bg-active)',
+                                  color: 'var(--accent-primary)',
+                                  borderColor: 'rgba(59, 130, 246, 0.3)',
+                              }
+                            : undefined
+                    }
+                    title={rightDrawerOpen ? 'Hide Order & Risk Drawer' : 'Show Order & Risk Drawer'}
+                >
+                    {rightDrawerOpen ? (
+                        <PanelRightClose className="w-3.5 h-3.5" />
+                    ) : (
+                        <PanelRight className="w-3.5 h-3.5" />
+                    )}
                 </button>
             </div>
-        </nav>
+        </header>
     );
 };

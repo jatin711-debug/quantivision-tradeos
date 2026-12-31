@@ -1,56 +1,51 @@
 /**
- * WatchlistWidget - Mini price cards (Compact)
+ * WatchlistWidget — Clickable Instrument Watchlist synced via switch_symbol
  */
 
 import { useSelector, useDispatch } from 'react-redux';
-import { TrendingUp, TrendingDown } from 'lucide-react';
 import { selectCoins, selectActiveSymbol, setActiveSymbol, selectMarketType } from '../../store/tradingSlice';
+import { formatPrice, formatPct, normalizeSignal } from '../ui';
 
 export const WatchlistWidget = ({ sendMessage }) => {
     const dispatch = useDispatch();
     const coins = useSelector(selectCoins);
     const activeSymbol = useSelector(selectActiveSymbol);
     const marketType = useSelector(selectMarketType);
-
-    const symbols = Object.keys(coins).slice(0, 5); // Limit to 5
+    const symbols = Object.keys(coins);
 
     const handleSelect = (symbol) => {
         dispatch(setActiveSymbol(symbol));
-        if (sendMessage) {
-            sendMessage({ action: 'set_active', symbol });
-        }
+        sendMessage?.({ action: 'switch_symbol', symbol });
     };
 
     return (
-        <div className="glass-card">
-            <div className="card-header py-2 px-3">
-                <div className="flex items-center justify-between w-full">
-                    <span className="text-xs font-semibold">Watchlist</span>
-                    <span className="badge badge-primary text-[10px]">{symbols.length}</span>
-                </div>
+        <div className="surface-panel">
+            <div className="panel-header">
+                <span className="panel-title">Watchlist</span>
+                <span className="pill pill-neutral font-mono">{symbols.length}</span>
             </div>
 
-            <div className="px-2 pb-2 max-h-[140px] overflow-y-auto">
-                {symbols.map(symbol => {
+            <div className="p-1.5 max-h-[180px] overflow-y-auto space-y-0.5">
+                {symbols.map((symbol) => {
                     const data = coins[symbol];
-                    const price = data?.price || 0;
-                    const change = data?.price_change_pct || 0;
-                    const isPositive = change >= 0;
+                    const { changePct } = normalizeSignal(data);
+                    const isPositive = changePct >= 0;
                     const displaySymbol = marketType === 'stocks' ? symbol : symbol.replace('USDT', '');
 
                     return (
                         <button
                             key={symbol}
                             onClick={() => handleSelect(symbol)}
-                            className={`w-full flex items-center justify-between p-2 rounded text-xs transition-all ${symbol === activeSymbol ? 'bg-blue-500/20' : 'hover:bg-white/5'
-                                }`}
+                            className="w-full flex items-center justify-between px-2 py-1.5 rounded text-xs transition-colors hover:bg-white/5"
+                            style={{
+                                background: symbol === activeSymbol ? 'var(--bg-active)' : undefined,
+                            }}
                         >
-                            <span className="font-medium">{displaySymbol}</span>
-                            <div className="flex items-center gap-2">
-                                <span className="font-mono">${price.toFixed(2)}</span>
-                                <span className={`flex items-center ${isPositive ? 'text-green-500' : 'text-red-500'}`}>
-                                    {isPositive ? <TrendingUp className="w-3 h-3" /> : <TrendingDown className="w-3 h-3" />}
-                                    {Math.abs(change).toFixed(1)}%
+                            <span className="font-mono font-semibold">{displaySymbol}</span>
+                            <div className="flex items-center gap-2 font-mono">
+                                <span>{formatPrice(data?.price)}</span>
+                                <span className={`text-[11px] w-14 text-right ${isPositive ? 'price-up' : 'price-down'}`}>
+                                    {formatPct(changePct)}
                                 </span>
                             </div>
                         </button>

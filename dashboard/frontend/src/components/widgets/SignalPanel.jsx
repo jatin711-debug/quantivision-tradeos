@@ -1,66 +1,75 @@
 /**
- * SignalPanel Widget - Live trading signals (Compact)
+ * SignalPanel — Clickable Live Alpha Signals across Active Instruments
  */
 
-import { useSelector } from 'react-redux';
-import { TrendingUp, TrendingDown, Minus } from 'lucide-react';
-import { selectCoins } from '../../store/tradingSlice';
+import { useSelector, useDispatch } from 'react-redux';
+import { selectCoins, selectActiveSymbol, selectMarketType, setActiveSymbol } from '../../store/tradingSlice';
+import { formatPrice, normalizeSignal } from '../ui';
 
-const SignalRow = ({ symbol, signal }) => {
-    const direction = signal?.signal_direction || 'HOLD';
-    const confidence = (signal?.signal_confidence || 0) * 100;
-    const price = signal?.price || 0;
+export const SignalPanel = ({ sendMessage }) => {
+    const dispatch = useDispatch();
+    const coins = useSelector(selectCoins);
+    const activeSymbol = useSelector(selectActiveSymbol);
+    const marketType = useSelector(selectMarketType);
+    const symbols = Object.keys(coins);
 
-    const getBadgeClass = () => {
-        if (direction === 'BUY') return 'badge-success';
-        if (direction === 'SELL') return 'badge-danger';
-        return 'badge-warning';
+    const handleSelect = (sym) => {
+        dispatch(setActiveSymbol(sym));
+        sendMessage?.({ action: 'switch_symbol', symbol: sym });
     };
 
     return (
-        <div className="flex items-center justify-between py-2 border-b last:border-0"
-            style={{ borderColor: 'var(--border-subtle)' }}>
-            <div className="flex items-center gap-2">
-                <span className="font-medium text-xs">{symbol}</span>
-                <span className="text-xs font-mono" style={{ color: 'var(--text-muted)' }}>
-                    ${price.toFixed(2)}
-                </span>
-            </div>
-            <div className="flex items-center gap-2">
-                <span className={`badge text-[10px] ${getBadgeClass()}`}>{direction}</span>
-                <span className="text-xs font-mono" style={{ color: 'var(--text-muted)' }}>
-                    {confidence.toFixed(0)}%
-                </span>
-            </div>
-        </div>
-    );
-};
-
-export const SignalPanel = () => {
-    const coins = useSelector(selectCoins);
-    const symbols = Object.keys(coins).slice(0, 4); // Show top 4 to save space
-
-    return (
-        <div className="glass-card">
-            <div className="card-header py-2 px-3">
-                <div className="flex items-center gap-2">
-                    <span className="text-xs font-semibold">Live Signals</span>
-                    <div className="w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse" />
+        <div className="surface-panel">
+            <div className="panel-header">
+                <div className="flex items-center gap-1.5">
+                    <span className="panel-title">Alpha Signals</span>
+                    <span className="w-1.5 h-1.5 rounded-full animate-pulse" style={{ background: 'var(--accent-success)' }} />
                 </div>
+                <span className="text-[10px] font-mono" style={{ color: 'var(--text-muted)' }}>
+                    {symbols.length} feeds
+                </span>
             </div>
 
-            <div className="px-3 pb-2">
+            <div className="p-1.5 max-h-[180px] overflow-y-auto space-y-0.5">
                 {symbols.length > 0 ? (
-                    symbols.map(symbol => (
-                        <SignalRow
-                            key={symbol}
-                            symbol={symbol.replace('USDT', '')}
-                            signal={coins[symbol]}
-                        />
-                    ))
+                    symbols.map((sym) => {
+                        const data = coins[sym];
+                        const { direction, confidence } = normalizeSignal(data);
+                        const shortName = marketType === 'stocks' ? sym : sym.replace('USDT', '');
+                        const pillClass =
+                            direction === 'BUY'
+                                ? 'pill-success'
+                                : direction === 'SELL'
+                                    ? 'pill-danger'
+                                    : 'pill-neutral';
+
+                        return (
+                            <button
+                                key={sym}
+                                onClick={() => handleSelect(sym)}
+                                className="w-full flex items-center justify-between px-2 py-1.5 rounded text-xs transition-colors"
+                                style={{
+                                    background: sym === activeSymbol ? 'var(--bg-active)' : 'transparent',
+                                }}
+                            >
+                                <div className="flex items-center gap-2 min-w-0">
+                                    <span className="font-mono font-semibold">{shortName}</span>
+                                    <span className="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                        {formatPrice(data?.price)}
+                                    </span>
+                                </div>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                    <span className={`pill ${pillClass}`}>{direction}</span>
+                                    <span className="font-mono text-[10px] w-7 text-right" style={{ color: 'var(--text-muted)' }}>
+                                        {(confidence * 100).toFixed(0)}%
+                                    </span>
+                                </div>
+                            </button>
+                        );
+                    })
                 ) : (
-                    <div className="py-2 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-                        Waiting for signals...
+                    <div className="py-4 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+                        Warming up signal engine...
                     </div>
                 )}
             </div>

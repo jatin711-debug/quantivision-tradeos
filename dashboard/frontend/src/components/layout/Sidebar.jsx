@@ -1,79 +1,107 @@
 /**
- * Sidebar Component - Left icon navigation
+ * Sidebar — Left 52px Navigation Rail (Every item wired to a dedicated view)
  */
 
-import { useState } from 'react';
+import { useSelector } from 'react-redux';
 import {
     LayoutDashboard,
-    Eye,
-    LineChart,
+    FlaskConical,
+    Compass,
+    Layers,
     History,
     BarChart3,
-    FlaskConical,
     Settings,
     Zap,
+    ZapOff,
 } from 'lucide-react';
+import { selectAllPositions, selectGlobalStats } from '../../store/tradingSlice';
 
-const SIDEBAR_ITEMS = [
-    { id: 'dashboard', icon: LayoutDashboard, label: 'Dashboard', active: true },
-    { id: 'backtest', icon: FlaskConical, label: 'Nautilus Backtest Lab' },
-    { id: 'watchlist', icon: Eye, label: 'Watchlist' },
-    { id: 'positions', icon: LineChart, label: 'Positions' },
-    { id: 'history', icon: History, label: 'Trade History' },
-    { id: 'analytics', icon: BarChart3, label: 'Analytics' },
+const NAV_ITEMS = [
+    { id: 'dashboard', icon: LayoutDashboard, label: 'Trading Terminal' },
+    { id: 'backtest', icon: FlaskConical, label: 'Backtest & ML Lab' },
+    { id: 'watchlist', icon: Compass, label: 'Markets & Screener' },
+    { id: 'positions', icon: Layers, label: 'Positions & Risk' },
+    { id: 'history', icon: History, label: 'Execution Blotter' },
+    { id: 'analytics', icon: BarChart3, label: 'Analytics & Telemetry' },
 ];
 
-export const Sidebar = ({ activeView, onViewChange }) => {
-    const [hoveredItem, setHoveredItem] = useState(null);
+export const Sidebar = ({ activeView, onViewChange, sendMessage }) => {
+    const positions = useSelector(selectAllPositions);
+    const stats = useSelector(selectGlobalStats);
+    const autoEnabled = stats.autoTradeEnabled && !stats.killSwitchActive;
+
+    const handleToggleAutoTrade = () => {
+        if (stats.killSwitchActive) {
+            onViewChange?.('positions');
+            return;
+        }
+        sendMessage?.({ action: 'toggle_auto_trade' });
+    };
 
     return (
         <aside className="sidebar">
-            {/* Main navigation */}
-            <div className="flex flex-col gap-2 flex-1">
-                {SIDEBAR_ITEMS.map((item) => (
-                    <button
-                        key={item.id}
-                        onClick={() => onViewChange?.(item.id)}
-                        onMouseEnter={() => setHoveredItem(item.id)}
-                        onMouseLeave={() => setHoveredItem(null)}
-                        className={`sidebar-item ${activeView === item.id ? 'active' : ''}`}
-                    >
-                        <item.icon className="w-5 h-5" />
-                        <span className="sidebar-tooltip">{item.label}</span>
-                    </button>
-                ))}
+            <div className="flex flex-col gap-1.5 flex-1">
+                {NAV_ITEMS.map((item) => {
+                    const Icon = item.icon;
+                    const isActive = activeView === item.id;
+                    const showBadge = item.id === 'positions' && positions.length > 0;
+                    return (
+                        <button
+                            key={item.id}
+                            onClick={() => onViewChange?.(item.id)}
+                            className={`sidebar-btn ${isActive ? 'active' : ''}`}
+                            aria-label={item.label}
+                        >
+                            <Icon className="w-[18px] h-[18px]" strokeWidth={1.8} />
+                            {showBadge && (
+                                <span
+                                    className="absolute top-1 right-1 min-w-[14px] h-[14px] px-1 rounded-full text-[9px] font-mono font-bold flex items-center justify-center"
+                                    style={{ background: 'var(--accent-primary)', color: '#fff' }}
+                                >
+                                    {positions.length}
+                                </span>
+                            )}
+                            <span className="sidebar-tooltip">{item.label}</span>
+                        </button>
+                    );
+                })}
             </div>
 
-            {/* Divider */}
-            <div style={{
-                width: '32px',
-                height: '1px',
-                background: 'var(--border-default)',
-                margin: '8px 0'
-            }} />
+            <div className="w-6 h-px my-2" style={{ background: 'var(--border-default)' }} />
 
-            {/* Bottom items */}
-            <div className="flex flex-col gap-2">
-                {/* Auto-trade indicator */}
+            <div className="flex flex-col gap-1.5">
+                {/* Master Auto-Trade Toggle */}
                 <button
-                    className="sidebar-item"
-                    onMouseEnter={() => setHoveredItem('auto-trade')}
-                    onMouseLeave={() => setHoveredItem(null)}
-                    style={{ color: 'var(--accent-success)' }}
+                    onClick={handleToggleAutoTrade}
+                    className="sidebar-btn"
+                    style={{
+                        color: autoEnabled ? 'var(--accent-success)' : 'var(--text-muted)',
+                        background: autoEnabled ? 'var(--accent-success-soft)' : 'transparent',
+                    }}
+                    aria-label="Toggle Auto-Trade"
                 >
-                    <Zap className="w-5 h-5" />
-                    <span className="sidebar-tooltip">Auto-Trade Active</span>
+                    {autoEnabled ? (
+                        <Zap className="w-[17px] h-[17px]" strokeWidth={2} />
+                    ) : (
+                        <ZapOff className="w-[17px] h-[17px]" strokeWidth={1.8} />
+                    )}
+                    <span className="sidebar-tooltip">
+                        {stats.killSwitchActive
+                            ? 'Kill Switch Active — Click to Manage'
+                            : autoEnabled
+                                ? 'Auto-Trade: ON (Click to Pause)'
+                                : 'Auto-Trade: PAUSED (Click to Enable)'}
+                    </span>
                 </button>
 
-                {/* Settings */}
+                {/* Settings & Brokers */}
                 <button
                     onClick={() => onViewChange?.('settings')}
-                    onMouseEnter={() => setHoveredItem('settings')}
-                    onMouseLeave={() => setHoveredItem(null)}
-                    className={`sidebar-item ${activeView === 'settings' ? 'active' : ''}`}
+                    className={`sidebar-btn ${activeView === 'settings' ? 'active' : ''}`}
+                    aria-label="Brokers & Settings"
                 >
-                    <Settings className="w-5 h-5" />
-                    <span className="sidebar-tooltip">Settings</span>
+                    <Settings className="w-[18px] h-[18px]" strokeWidth={1.8} />
+                    <span className="sidebar-tooltip">Brokers &amp; Settings</span>
                 </button>
             </div>
         </aside>

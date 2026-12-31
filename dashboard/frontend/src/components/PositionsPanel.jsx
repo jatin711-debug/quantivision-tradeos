@@ -1,58 +1,123 @@
 /**
- * PositionsPanel - Active positions display (Compact)
+ * PositionsPanel — Active Positions across the current market with 1-Click Close
  */
 
-import { Layers } from 'lucide-react';
+import { useState } from 'react';
+import { useSelector, useDispatch } from 'react-redux';
+import { Layers, X } from 'lucide-react';
+import {
+    selectAllPositions,
+    selectActiveSymbol,
+    selectMarketType,
+    setActiveSymbol,
+} from '../store/tradingSlice';
+import { formatPrice, formatSignedCurrency } from './ui';
 
-export const PositionsPanel = ({ activeCoinData, tradeStats }) => {
-    const formatCurrency = (val) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(val || 0);
-    const positions = activeCoinData?.positions || [];
+const API_BASE = 'http://localhost:8000';
+
+export const PositionsPanel = ({ sendMessage, compact = true }) => {
+    const dispatch = useDispatch();
+    const positions = useSelector(selectAllPositions);
+    const activeSymbol = useSelector(selectActiveSymbol);
+    const marketType = useSelector(selectMarketType);
+    const [closingSym, setClosingSym] = useState(null);
+
+    const handleClose = async (e, symbol) => {
+        e.stopPropagation();
+        setClosingSym(symbol);
+        try {
+            await fetch(`${API_BASE}/api/positions/${marketType}/${symbol}/close`, {
+                method: 'POST',
+            });
+            sendMessage?.({ action: 'close_position', symbol });
+        } finally {
+            setClosingSym(null);
+        }
+    };
+
+    const handleJump = (symbol) => {
+        dispatch(setActiveSymbol(symbol));
+        sendMessage?.({ action: 'switch_symbol', symbol });
+    };
 
     return (
-        <div className="glass-card h-full flex flex-col overflow-hidden">
-            {/* Header */}
-            <div className="flex justify-between items-center px-3 py-2 border-b" style={{ borderColor: 'var(--border-subtle)' }}>
-                <h3 className="font-semibold text-xs flex items-center gap-2">
-                    <Layers className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
-                    Active Positions
-                </h3>
-                <span className="badge badge-primary text-[10px]">{positions.length}</span>
-            </div>
-
-            {/* Positions List */}
-            <div className="flex-1 overflow-y-auto p-2">
-                {positions.length > 0 ? (
-                    <div className="space-y-2">
-                        {positions.map((pos) => (
-                            <div key={pos.id} className="rounded-lg p-2 relative" style={{ background: 'var(--bg-tertiary)' }}>
-                                <div className={`absolute top-0 left-0 w-1 h-full rounded-l ${pos.side === 'LONG' ? 'bg-green-500' : 'bg-red-500'}`} />
-
-                                <div className="flex justify-between items-center pl-2">
-                                    <div className="flex items-center gap-2">
-                                        <span className={`text-[10px] font-bold ${pos.side === 'LONG' ? 'text-green-400' : 'text-red-400'}`}>
-                                            {pos.side}
-                                        </span>
-                                        <span className="text-xs text-gray-400">x{pos.size.toFixed(4)}</span>
-                                    </div>
-                                    <span className={`font-mono font-bold text-xs ${pos.unrealized_pnl >= 0 ? 'text-green-400' : 'text-red-400'}`}>
-                                        {formatCurrency(pos.unrealized_pnl)}
-                                    </span>
-                                </div>
-
-                                <div className="flex justify-between items-center pl-2 mt-1 text-[10px] text-gray-500">
-                                    <span>Entry: ${pos.entry_price.toFixed(2)}</span>
-                                    <span>
-                                        <span className="text-green-500">{pos.take_profit.toFixed(0)}</span>
-                                        <span className="mx-1">/</span>
-                                        <span className="text-red-500">{pos.stop_loss.toFixed(0)}</span>
-                                    </span>
-                                </div>
-                            </div>
-                        ))}
+        <div className="surface-panel h-full flex flex-col overflow-hidden">
+            {!compact && (
+                <div className="panel-header">
+                    <div className="flex items-center gap-2">
+                        <Layers className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+                        <span className="panel-title">Open Positions</span>
                     </div>
+                    <span className="pill pill-primary font-mono">{positions.length}</span>
+                </div>
+            )}
+
+            <div className="flex-1 overflow-auto">
+                {positions.length > 0 ? (
+                    <table className="data-table">
+                        <thead>
+                            <tr>
+                                <th>Symbol</th>
+                                <th>Side</th>
+                                <th className="text-right">Qty</th>
+                                <th className="text-right">Entry</th>
+                                <th className="text-right">SL / TP</th>
+                                <th className="text-right">uPnL</th>
+                                <th className="text-right">Action</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {positions.map((pos) => {
+                                const isLong = pos.side === 'LONG';
+                                const isProfit = (pos.unrealized_pnl || 0) >= 0;
+                                const isActive = pos.symbol === activeSymbol;
+                                return (
+                                    <tr
+                                        key={`${pos.symbol}-${pos.id}`}
+                                        onClick={() => handleJump(pos.symbol)}
+                                        className="cursor-pointer"
+                                        style={isActive ? { background: 'var(--bg-active)' } : undefined}
+                                    >
+                                        <td className="font-mono font-semibold">{pos.symbol}</td>
+                                        <td>
+                                            <span className={`pill ${isLong ? 'pill-success' : 'pill-danger'}`}>
+                                                {pos.side}
+                                            </span>
+                                        </td>
+                                        <td className="text-right font-mono">{Number(pos.size || 0).toFixed(4)}</td>
+                                        <td className="text-right font-mono">{formatPrice(pos.entry_price)}</td>
+                                        <td className="text-right font-mono text-[11px]">
+                                            <span className="price-down">{Number(pos.stop_loss || 0).toFixed(1)}</span>
+                                            <span className="mx-1" style={{ color: 'var(--text-muted)' }}>/</span>
+                                            <span className="price-up">{Number(pos.take_profit || 0).toFixed(1)}</span>
+                                        </td>
+                                        <td className={`text-right font-mono font-semibold ${isProfit ? 'price-up' : 'price-down'}`}>
+                                            {formatSignedCurrency(pos.unrealized_pnl)}
+                                        </td>
+                                        <td className="text-right">
+                                            <button
+                                                onClick={(e) => handleClose(e, pos.symbol)}
+                                                disabled={closingSym === pos.symbol}
+                                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium transition-colors"
+                                                style={{
+                                                    background: 'var(--accent-danger-soft)',
+                                                    color: 'var(--accent-danger)',
+                                                }}
+                                                title="Close position at market"
+                                            >
+                                                <X className="w-3 h-3" />
+                                                Close
+                                            </button>
+                                        </td>
+                                    </tr>
+                                );
+                            })}
+                        </tbody>
+                    </table>
                 ) : (
-                    <div className="h-full flex items-center justify-center text-xs text-gray-500">
-                        No active positions
+                    <div className="h-full flex flex-col items-center justify-center py-6 text-xs gap-1" style={{ color: 'var(--text-muted)' }}>
+                        <span>No open positions</span>
+                        <span className="text-[11px]">Use the Order Ticket or Auto-Trade to open a position</span>
                     </div>
                 )}
             </div>

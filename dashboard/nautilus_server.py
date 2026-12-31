@@ -193,6 +193,7 @@ class UnifiedMarketHub:
             bar_type="BTCUSDT.BINANCE-1-MINUTE-LAST-EXTERNAL",
         )
         self._tasks: List[asyncio.Task] = []
+        self._crypto_ws: Optional[Any] = None
         self._running = False
         self._started_at = datetime.now(timezone.utc)
 
@@ -335,18 +336,19 @@ class UnifiedMarketHub:
             except Exception as exc:
                 logger.warning("Crypto preload failed for %s: %s", sym, exc)
 
-        # Free Binance combined kline WebSocket stream
-        streams = "/".join(f"{s.lower()}@kline_1m" for s in self.crypto_symbols.keys())
-        ws_urls = [
-            f"wss://data-stream.binance.vision/stream?streams={streams}",
-            f"wss://stream.binance.com:9443/stream?streams={streams}",
+        # Free Binance combined kline WebSocket stream (rebuilds stream URL if symbols change)
+        ws_bases = [
+            "wss://data-stream.binance.vision/stream?streams=",
+            "wss://stream.binance.com:9443/stream?streams=",
         ]
         idx = 0
         while self._running:
-            url = ws_urls[idx % len(ws_urls)]
+            streams = "/".join(f"{s.lower()}@kline_1m" for s in list(self.crypto_symbols.keys()))
+            url = ws_bases[idx % len(ws_bases)] + streams
             idx += 1
             try:
                 async with websockets.connect(url, ping_interval=20, ping_timeout=20) as ws:
+                    self._crypto_ws = ws
                     logger.info("Connected to free Binance live stream: %s", url)
                     async for raw in ws:
                         if not self._running:
@@ -371,8 +373,69 @@ class UnifiedMarketHub:
             except asyncio.CancelledError:
                 break
             except Exception as exc:
-                logger.warning("Binance WS reconnecting in 5s (%s)", exc)
-                await asyncio.sleep(5)
+                logger.warning("Binance WS reconnecting in 3s (%s)", exc)
+                await asyncio.sleep(3)
+            finally:
+                self._crypto_ws = None
+
+    async def add_symbol(self, market: str, symbol: str) -> str:
+        """Dynamically add a crypto pair or US equity ticker and preload its historical bars."""
+        sym = symbol.strip().upper()
+        if market == "crypto" and not sym.endswith("USDT"):
+            sym = f"{sym}USDT"
+        sym_map = self.get_symbols_map(market)
+        if sym not in sym_map:
+            sym_map[sym] = SymbolFeedState(symbol=sym)
+
+        loop = asyncio.get_running_loop()
+        try:
+            if market == "crypto":
+                df = await loop.run_in_executor(
+                    None, lambda s=sym: fetch_binance_klines(s, timeframe="1m", limit=180)
+                )
+            else:
+                df = await loop.run_in_executor(
+                    None, lambda s=sym: fetch_equity_bars(s, timeframe="5m", days=5)
+                )
+                df = df.tail(180)
+            for ts, row in df.iterrows():
+                self._ingest_bar(
+                    market,
+                    sym,
+                    float(row["open"]),
+                    float(row["high"]),
+                    float(row["low"]),
+                    float(row["close"]),
+                    float(row["volume"]),
+                    int(ts.value),
+                    allow_trading=False,
+                )
+            logger.info("Dynamically preloaded %d bars for %s (%s)", len(df), sym, market)
+        except Exception as exc:
+            logger.warning("Dynamic preload failed for %s (%s): %s", sym, market, exc)
+
+        if market == "stocks":
+            self.active_stock_symbol = sym
+        else:
+            self.active_crypto_symbol = sym
+            # Trigger Binance combined stream reconnect so live klines include the new pair
+            if self._crypto_ws is not None:
+                try:
+                    await self._crypto_ws.close()
+                except Exception:
+                    pass
+        return sym
+
+    def remove_symbol(self, market: str, symbol: str) -> None:
+        sym = symbol.strip().upper()
+        sym_map = self.get_symbols_map(market)
+        if len(sym_map) <= 1 or sym not in sym_map:
+            return
+        del sym_map[sym]
+        if market == "stocks" and self.active_stock_symbol == sym:
+            self.active_stock_symbol = next(iter(sym_map.keys()))
+        elif market != "stocks" and self.active_crypto_symbol == sym:
+            self.active_crypto_symbol = next(iter(sym_map.keys()))
 
     async def _preload_and_poll_stocks(self) -> None:
         """Load US Equities bars (Alpaca free IEX or Yahoo Finance) and refresh periodically."""
@@ -427,13 +490,18 @@ class UnifiedMarketHub:
         coins_payload: Dict[str, Any] = {}
         for sym, st in sym_map.items():
             pos = ledger.positions.get(sym)
+            sig_dir_num = st.last_signal.get("direction", 0)
+            sig_dir_str = "BUY" if sig_dir_num > 0 else ("SELL" if sig_dir_num < 0 else "HOLD")
             coins_payload[sym] = {
                 "symbol": sym,
                 "price": round(st.current_price, 6),
                 "change_pct": round(st.price_change_pct, 2),
+                "price_change_pct": round(st.price_change_pct, 2),
                 "candles": list(st.candles),
                 "indicators": st.indicators,
                 "signal": st.last_signal,
+                "signal_direction": sig_dir_str,
+                "signal_confidence": st.last_signal.get("confidence", 0.0),
                 "positions": [pos.to_dict()] if pos else [],
                 "auto_trade_enabled": ledger.auto_trade_enabled and not ledger.kill_switch_active,
             }
@@ -814,12 +882,18 @@ async def _handle_ws(websocket: WebSocket, market: str):
             raw = await websocket.receive_text()
             msg = json.loads(raw)
             action = msg.get("action")
-            if action == "switch_symbol" and msg.get("symbol"):
+            if action in ("switch_symbol", "set_active") and msg.get("symbol"):
                 sym = str(msg["symbol"]).upper()
-                if market == "stocks":
-                    hub.active_stock_symbol = sym
-                else:
-                    hub.active_crypto_symbol = sym
+                sym_map = hub.get_symbols_map(market)
+                if sym in sym_map:
+                    if market == "stocks":
+                        hub.active_stock_symbol = sym
+                    else:
+                        hub.active_crypto_symbol = sym
+            elif action in ("add_coin", "add_stock", "add_symbol") and msg.get("symbol"):
+                await hub.add_symbol(market, str(msg["symbol"]))
+            elif action == "remove_symbol" and msg.get("symbol"):
+                hub.remove_symbol(market, str(msg["symbol"]))
             elif action == "toggle_auto_trade":
                 ledger = hub.get_ledger(market)
                 if not ledger.kill_switch_active:
