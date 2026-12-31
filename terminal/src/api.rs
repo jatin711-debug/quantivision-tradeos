@@ -1,5 +1,6 @@
-//! Dashboard transport. The client never sends application messages on the
-//! WebSocket. Selecting a ticker must not change the shared dashboard state.
+//! Dashboard & direct market-data transport.
+//! By default the client is strictly read-only; order/kill-switch REST endpoints
+//! are only callable when opt-in `--trade` mode is enabled and confirmed.
 use std::{collections::HashMap, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -19,20 +20,26 @@ use crate::model::*;
 #[derive(Clone, Debug)]
 pub enum Request {
     Feed(Market),
+    Depth(String),
     History(ChartKey, bool),
     Forecast(ChartKey, String, String),
     Backtest(Backtest),
     Alpaca,
+    BootStatus,
+    Trade(TradeAction),
 }
 
 #[derive(Debug)]
 pub enum Update {
     Feed(Snapshot),
     Disconnected(String),
+    Depth(DepthState),
     History(Result<History>),
     Forecast(Result<Forecast>),
     Backtest(Result<Report>),
     Alpaca(Result<Broker>),
+    Boot(Result<BootStatus>),
+    TradeResult(Result<String>),
 }
 
 #[derive(Clone)]
@@ -123,6 +130,7 @@ impl Api {
             .json(&json!({
                 "market": key.market, "symbol": key.symbol, "timeframe": key.interval.name,
                 "days": key.days, "horizon": 24, "model": model,
+                "timesfm_version": "3.0",
                 "context_note": note, "allow_synthetic": false,
             }));
         let Envelope { forecast } = response(request).await?;
@@ -137,6 +145,39 @@ impl Api {
             mode: String,
         }
         let key = &spec.chart;
+        if spec.strategy.is_portfolio() {
+            let use_ml = spec.strategy == Strategy::PortfolioMl;
+            let symbols = key.market.default_portfolio();
+            let request = self
+                .http
+                .post(self.base.join("api/backtest/portfolio")?)
+                .json(&json!({
+                    "asset_class": key.market.asset(),
+                    "symbols": symbols,
+                    "timeframe": key.interval.name,
+                    "capital": 100_000.0,
+                    "bars": spec.bars().min(4000),
+                    "days": key.days,
+                    "top_k_long": 3,
+                    "bottom_k_short": if key.market == Market::Crypto { 2 } else { 0 },
+                    "rebalance_every_bars": if key.interval.secs >= 86400 {
+                        if key.market == Market::Crypto { 7 } else { 21 }
+                    } else { 12 },
+                    "use_maker_rebalance": true,
+                    "use_ml": use_ml,
+                    "walk_forward": use_ml,
+                    "allow_shorting": key.market == Market::Crypto,
+                    "allow_synthetic": false,
+                }));
+            let Envelope { mut report, .. } = response(request).await?;
+            if report.symbol.is_empty() {
+                report.symbol = format!("{} SYMS", report.symbols.len().max(symbols.len()));
+            }
+            if report.timeframe.is_empty() {
+                report.timeframe = key.interval.name.into();
+            }
+            return Ok(report);
+        }
         let request = self
             .http
             .post(self.base.join("api/backtest")?)
@@ -163,9 +204,93 @@ impl Api {
         response(request).await
     }
 
+    async fn boot_status(&self) -> Result<BootStatus> {
+        let request = self
+            .http
+            .get(self.base.join("api/boot/status")?)
+            .timeout(Duration::from_secs(10));
+        response(request).await
+    }
+
+    async fn trade(&self, action: TradeAction) -> Result<String> {
+        match action {
+            TradeAction::Open {
+                market,
+                symbol,
+                side,
+                alpaca_paper,
+            } => {
+                let request = self
+                    .http
+                    .post(self.base.join("api/trade/manual")?)
+                    .json(&json!({
+                        "market": market.name(),
+                        "symbol": symbol,
+                        "side": side,
+                        "execution_mode": if alpaca_paper { "alpaca_paper" } else { "local" },
+                    }))
+                    .timeout(Duration::from_secs(20));
+                let _: Value = response(request).await?;
+                Ok(format!(
+                    "Submitted {side} {symbol} ({})",
+                    if alpaca_paper {
+                        "Alpaca Paper"
+                    } else {
+                        "Local Sim"
+                    }
+                ))
+            }
+            TradeAction::Close {
+                market,
+                symbol,
+                alpaca_paper,
+            } => {
+                let mut url = self.base.join("api/positions/")?;
+                url.path_segments_mut()
+                    .expect("HTTP origin")
+                    .pop_if_empty()
+                    .push(market.name())
+                    .push(&symbol)
+                    .push("close");
+                let request = self
+                    .http
+                    .post(url)
+                    .query(&[(
+                        "execution_mode",
+                        if alpaca_paper {
+                            "alpaca_paper"
+                        } else {
+                            "local"
+                        },
+                    )])
+                    .timeout(Duration::from_secs(20));
+                let _: Value = response(request).await?;
+                Ok(format!("Closed {symbol} position"))
+            }
+            TradeAction::KillSwitch { market, trigger } => {
+                let request = self
+                    .http
+                    .post(self.base.join("api/kill-switch")?)
+                    .json(&json!({
+                        "market": market.name(),
+                        "action": if trigger { "trigger" } else { "reset" },
+                        "reason": "QuantiVision Rust Terminal Kill Switch",
+                    }))
+                    .timeout(Duration::from_secs(15));
+                let _: Value = response(request).await?;
+                Ok(if trigger {
+                    format!("Kill switch triggered ({})", market.name())
+                } else {
+                    format!("Kill switch reset ({})", market.name())
+                })
+            }
+        }
+    }
+
     async fn execute(&self, request: Request, sender: Sender) {
         let update = match request {
             Request::Feed(market) => return self.stream(market, sender).await,
+            Request::Depth(symbol) => return self.stream_depth(symbol, sender).await,
             Request::History(key, refresh) => {
                 // Coalesce rapid watchlist navigation before it starts a data fetch.
                 if !refresh {
@@ -178,8 +303,107 @@ impl Api {
             }
             Request::Backtest(spec) => Update::Backtest(self.backtest(spec).await),
             Request::Alpaca => Update::Alpaca(self.alpaca().await),
+            Request::BootStatus => Update::Boot(self.boot_status().await),
+            Request::Trade(action) => Update::TradeResult(self.trade(action).await),
         };
         sender.send(update).await;
+    }
+
+    /// Native Rust sub-100ms Binance L2 Orderbook (@depth20@100ms) + Trade Tape (@aggTrade) stream.
+    async fn stream_depth(&self, symbol: String, sender: Sender) {
+        let lower = symbol.to_ascii_lowercase();
+        let urls = [
+            format!(
+                "wss://data-stream.binance.vision/stream?streams={lower}@depth20@100ms/{lower}@aggTrade"
+            ),
+            format!(
+                "wss://stream.binance.com:9443/stream?streams={lower}@depth20@100ms/{lower}@aggTrade"
+            ),
+        ];
+        let mut state = DepthState {
+            symbol: symbol.clone(),
+            ..DepthState::default()
+        };
+        let mut idx = 0usize;
+        let mut delay = 2u64;
+        loop {
+            let url = &urls[idx % urls.len()];
+            idx += 1;
+            let res: Result<()> = async {
+                let (mut socket, _) =
+                    timeout(Duration::from_secs(6), connect_async(url.as_str())).await??;
+                state.connected = true;
+                state.error = None;
+                delay = 2;
+                let mut last_emit = tokio::time::Instant::now() - Duration::from_secs(1);
+                loop {
+                    let msg = timeout(Duration::from_secs(12), socket.next())
+                        .await
+                        .context("L2 stream timed out")?
+                        .context("L2 stream closed")??;
+                    if let Message::Text(raw) = msg {
+                        let Ok(val) = serde_json::from_str::<Value>(raw.as_str()) else {
+                            continue;
+                        };
+                        let stream = val["stream"].as_str().unwrap_or("");
+                        let data = &val["data"];
+                        if stream.contains("depth") {
+                            let parse_levels = |arr: Option<&Vec<Value>>| -> Vec<BookLevel> {
+                                arr.into_iter()
+                                    .flatten()
+                                    .filter_map(|row| {
+                                        let p = row.get(0)?.as_str()?.parse::<f64>().ok()?;
+                                        let q = row.get(1)?.as_str()?.parse::<f64>().ok()?;
+                                        (p > 0.0 && q > 0.0)
+                                            .then_some(BookLevel { price: p, qty: q })
+                                    })
+                                    .collect()
+                            };
+                            let bids = parse_levels(data["bids"].as_array());
+                            let asks = parse_levels(data["asks"].as_array());
+                            if !bids.is_empty() && !asks.is_empty() {
+                                state.bids = bids;
+                                state.asks = asks;
+                                state.recompute_ofi();
+                            }
+                        } else if stream.contains("aggTrade")
+                            && let (Some(p), Some(q)) = (
+                                data["p"].as_str().and_then(|s| s.parse::<f64>().ok()),
+                                data["q"].as_str().and_then(|s| s.parse::<f64>().ok()),
+                            )
+                        {
+                            state.tape.insert(
+                                0,
+                                TapeTrade {
+                                    price: p,
+                                    qty: q,
+                                    buyer_is_maker: data["m"].as_bool().unwrap_or(false),
+                                    ts_ms: data["T"].as_i64().unwrap_or(0),
+                                },
+                            );
+                            state.tape.truncate(40);
+                        }
+                        if last_emit.elapsed() >= Duration::from_millis(120) {
+                            last_emit = tokio::time::Instant::now();
+                            if !sender.send(Update::Depth(state.clone())).await {
+                                return Ok(());
+                            }
+                        }
+                    } else if matches!(msg, Message::Close(_)) {
+                        bail!("L2 stream closed");
+                    }
+                }
+            }
+            .await;
+            let Err(err) = res else { break };
+            state.connected = false;
+            state.error = Some(format!("{err} · retry {delay}s"));
+            if !sender.send(Update::Depth(state.clone())).await {
+                break;
+            }
+            sleep(Duration::from_secs(delay)).await;
+            delay = (delay * 2).min(16);
+        }
     }
 
     async fn stream(&self, market: Market, sender: Sender) {
@@ -277,7 +501,7 @@ pub struct Network {
 
 impl Network {
     pub fn new(server: &str) -> Result<Self> {
-        let (tx, rx) = mpsc::channel(8);
+        let (tx, rx) = mpsc::channel(16);
         Ok(Self {
             api: Api::new(server)?,
             tx,
@@ -301,6 +525,13 @@ impl Network {
         let api = self.api.clone();
         let task = tokio::spawn(async move { api.execute(request, sender).await });
         self.tasks.insert(kind, (self.generation, task));
+    }
+
+    pub fn cancel_depth(&mut self) {
+        let kind = std::mem::discriminant(&Request::Depth(String::new()));
+        if let Some((_, old)) = self.tasks.remove(&kind) {
+            old.abort();
+        }
     }
 
     pub async fn next(&mut self) -> Update {

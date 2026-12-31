@@ -18,28 +18,82 @@ use crate::{
     model::*,
 };
 
-const BLACK: Color = Color::Rgb(9, 12, 16);
-const STRIP: Color = Color::Rgb(22, 28, 35);
-const RULE: Color = Color::Rgb(69, 80, 92);
-const GRID: Color = Color::Rgb(43, 52, 63);
-const SUB: Color = Color::Rgb(151, 166, 181);
-const TEXT: Color = Color::Rgb(214, 222, 229);
-const WHITE: Color = Color::Rgb(243, 246, 249);
-const GREEN: Color = Color::Rgb(69, 214, 164);
-const RED: Color = Color::Rgb(255, 110, 123);
-const GOLD: Color = Color::Rgb(250, 192, 92);
+#[derive(Clone, Copy)]
+pub(super) struct Palette {
+    pub bg: Color,
+    pub strip: Color,
+    pub rule: Color,
+    pub grid: Color,
+    pub sub: Color,
+    pub text: Color,
+    pub white: Color,
+    pub green: Color,
+    pub red: Color,
+    pub gold: Color,
+    pub accent: Color,
+    pub accent2: Color,
+}
 
-fn sign(n: f64) -> Color {
-    if n > 0.0 {
-        GREEN
-    } else if n < 0.0 {
-        RED
-    } else {
-        TEXT
+impl Palette {
+    pub(super) fn for_theme(theme: ThemeKind) -> Self {
+        match theme {
+            ThemeKind::Noir => Self {
+                bg: Color::Rgb(5, 5, 5),
+                strip: Color::Rgb(18, 18, 22),
+                rule: Color::Rgb(62, 62, 72),
+                grid: Color::Rgb(36, 36, 42),
+                sub: Color::Rgb(148, 148, 160),
+                text: Color::Rgb(224, 224, 232),
+                white: Color::Rgb(248, 248, 252),
+                green: Color::Rgb(52, 211, 153),
+                red: Color::Rgb(248, 113, 113),
+                gold: Color::Rgb(245, 194, 107),
+                accent: Color::Rgb(125, 211, 252),
+                accent2: Color::Rgb(192, 132, 252),
+            },
+            ThemeKind::Slate => Self {
+                bg: Color::Rgb(9, 12, 16),
+                strip: Color::Rgb(22, 28, 35),
+                rule: Color::Rgb(69, 80, 92),
+                grid: Color::Rgb(43, 52, 63),
+                sub: Color::Rgb(151, 166, 181),
+                text: Color::Rgb(214, 222, 229),
+                white: Color::Rgb(243, 246, 249),
+                green: Color::Rgb(69, 214, 164),
+                red: Color::Rgb(255, 110, 123),
+                gold: Color::Rgb(250, 192, 92),
+                accent: Color::Rgb(117, 201, 225),
+                accent2: Color::Rgb(203, 168, 238),
+            },
+            ThemeKind::Amber => Self {
+                bg: Color::Rgb(4, 4, 2),
+                strip: Color::Rgb(24, 18, 6),
+                rule: Color::Rgb(120, 82, 24),
+                grid: Color::Rgb(54, 38, 12),
+                sub: Color::Rgb(186, 138, 64),
+                text: Color::Rgb(255, 196, 77),
+                white: Color::Rgb(255, 224, 138),
+                green: Color::Rgb(96, 224, 120),
+                red: Color::Rgb(255, 92, 72),
+                gold: Color::Rgb(255, 164, 32),
+                accent: Color::Rgb(255, 210, 110),
+                accent2: Color::Rgb(220, 145, 70),
+            },
+        }
+    }
+
+    pub(super) fn sign(self, n: f64) -> Color {
+        if n > 0.0 {
+            self.green
+        } else if n < 0.0 {
+            self.red
+        } else {
+            self.text
+        }
     }
 }
 
-fn num(n: f64, decimals: usize) -> String {
+pub(super) fn num(n: f64, decimals: usize) -> String {
     let mut digits = format!("{:.*}", decimals, n.abs());
     let mut i = digits.find('.').unwrap_or(digits.len());
     while i > 3 {
@@ -52,7 +106,7 @@ fn num(n: f64, decimals: usize) -> String {
     digits
 }
 
-fn px(n: f64) -> String {
+pub(super) fn px(n: f64) -> String {
     if n <= 0.0 {
         return "—".into();
     }
@@ -68,18 +122,18 @@ fn px(n: f64) -> String {
     )
 }
 
-fn compact(n: f64) -> String {
+pub(super) fn compact(n: f64) -> String {
     if n >= 10000.0 { num(n, 0) } else { px(n) }
 }
 
-fn qty(n: f64) -> String {
+pub(super) fn qty(n: f64) -> String {
     format!("{n:.6}")
         .trim_end_matches('0')
         .trim_end_matches('.')
         .to_string()
 }
 
-fn stamp(ts: i64, date: bool) -> String {
+pub(super) fn stamp(ts: i64, date: bool) -> String {
     let Ok(d) = OffsetDateTime::from_unix_timestamp(ts) else {
         return "—".into();
     };
@@ -90,7 +144,14 @@ fn stamp(ts: i64, date: bool) -> String {
     }
 }
 
-fn feed_is_stale(app: &App) -> bool {
+pub(super) fn stamp_hms(ts_ms: i64) -> String {
+    let Ok(d) = OffsetDateTime::from_unix_timestamp(ts_ms / 1000) else {
+        return "—".into();
+    };
+    format!("{:02}:{:02}:{:02}", d.hour(), d.minute(), d.second())
+}
+
+pub(super) fn feed_is_stale(app: &App) -> bool {
     !app.demo
         && (app.feed_error.is_some()
             || app
@@ -98,7 +159,7 @@ fn feed_is_stale(app: &App) -> bool {
                 .is_some_and(|last| last.elapsed().as_secs() > 4))
 }
 
-fn quote_is_old(app: &App, quote: &Quote) -> bool {
+pub(super) fn quote_is_old(app: &App, quote: &Quote) -> bool {
     feed_is_stale(app)
         || (!app.demo
             && quote.candles.last().is_none_or(|last| {
@@ -109,14 +170,14 @@ fn quote_is_old(app: &App, quote: &Quote) -> bool {
             }))
 }
 
-fn line<'a>(f: &mut Frame, a: Rect, row: u16, content: impl Into<Line<'a>>) {
+pub(super) fn line<'a>(f: &mut Frame, a: Rect, row: u16, content: impl Into<Line<'a>>) {
     if row < a.height && a.width > 0 {
         f.buffer_mut()
             .set_line(a.x, a.y + row, &content.into(), a.width);
     }
 }
 
-fn right(f: &mut Frame, a: Rect, row: u16, s: &str, style: impl Into<Style>) {
+pub(super) fn right(f: &mut Frame, a: Rect, row: u16, s: &str, style: impl Into<Style>) {
     if row >= a.height {
         return;
     }
@@ -125,68 +186,116 @@ fn right(f: &mut Frame, a: Rect, row: u16, s: &str, style: impl Into<Style>) {
         .set_stringn(a.right() - width as u16, a.y + row, s, width, style);
 }
 
-fn pair(f: &mut Frame, a: Rect, row: u16, label: &str, value: &str, color: Color) {
+pub(super) fn pair(
+    f: &mut Frame,
+    p: Palette,
+    a: Rect,
+    row: u16,
+    label: &str,
+    value: &str,
+    color: Color,
+) {
     let w = a.width.saturating_sub(value.width() as u16 + 1);
-    line(f, Rect { width: w, ..a }, row, label.fg(SUB));
+    line(f, Rect { width: w, ..a }, row, label.fg(p.sub));
     right(f, a, row, value, color);
 }
 
-fn panel(f: &mut Frame, a: Rect, title: &str) -> Rect {
+pub(super) fn panel(f: &mut Frame, p: Palette, a: Rect, title: &str) -> Rect {
     let block = Block::bordered()
         .merge_borders(MergeStrategy::Exact)
-        .border_style(RULE)
-        .title(format!(" {title} ").fg(WHITE).bold());
+        .border_style(p.rule)
+        .title(format!(" {title} ").fg(p.white).bold());
     let inner = block.inner(a);
     f.render_widget(block, a);
     inner.inner(Margin::new(1, 0))
 }
 
-fn header(f: &mut Frame, a: Rect, app: &App) {
+pub(super) fn panel_accent(f: &mut Frame, p: Palette, a: Rect, title: &str, border: Color) -> Rect {
+    let block = Block::bordered()
+        .merge_borders(MergeStrategy::Exact)
+        .border_style(border)
+        .title(format!(" {title} ").fg(p.white).bold());
+    let inner = block.inner(a);
+    f.render_widget(block, a);
+    inner.inner(Margin::new(1, 0))
+}
+
+fn header(f: &mut Frame, p: Palette, a: Rect, app: &App) {
     let status = if app.demo {
-        ("● DEMO", GOLD)
+        ("● DEMO", p.gold)
     } else if app.feed_error.is_some() {
-        ("● OFFLINE", RED)
+        ("● OFFLINE", p.red)
     } else if feed_is_stale(app) {
-        ("● STALE", GOLD)
+        ("● STALE", p.gold)
     } else if app.feed.is_some() {
-        ("● WS", GREEN)
+        ("● WS", p.green)
     } else {
-        ("○ SYNC", SUB)
+        ("○ SYNC", p.sub)
     };
     let width = a.width;
     let mut nav = vec![Span::styled(
-        if width < 78 { " QV " } else { " QUANTIVISION " },
-        Style::new().fg(WHITE).bold(),
+        if width < 92 { " QV " } else { " QUANTIVISION " },
+        Style::new().fg(p.white).bold(),
     )];
-    for (i, name) in ["Desk", "Markets", "Backtest", "Alpaca"].iter().enumerate() {
-        let marker = if i == app.view as usize { "▸" } else { " " };
-        let label = if width < 75 {
-            format!("{marker}{}:{name} ", i + 1)
-        } else {
+    let names: [&str; 6] = if width < 78 {
+        ["Dsk", "Mkt", "L2", "Lab", "Alp", "GPU"]
+    } else {
+        ["Desk", "Markets", "Depth", "Backtest", "Alpaca", "GPU"]
+    };
+    let bracketed = width >= 108;
+    for (i, name) in names.iter().enumerate() {
+        let active = i == app.view as usize;
+        let marker = if active { "▸" } else { " " };
+        let label = if bracketed {
             format!("{marker}[{}] {name} ", i + 1)
-        };
-        let style = if i == app.view as usize {
-            Style::new().fg(BLACK).bg(TEXT).bold()
         } else {
-            Style::new().fg(SUB)
+            format!("{marker}{}:{name} ", i + 1)
+        };
+        let style = if active {
+            Style::new().fg(p.bg).bg(p.text).bold()
+        } else {
+            Style::new().fg(p.sub)
         };
         nav.push(Span::styled(label, style));
     }
     f.buffer_mut()
-        .set_style(Rect { height: 1, ..a }, Style::new().bg(STRIP));
+        .set_style(Rect { height: 1, ..a }, Style::new().bg(p.strip));
     line(f, a, 0, Line::from(nav));
-    let tag = if width >= 94 {
-        format!("{}   READ ONLY ", status.0)
+
+    let vram_chip = if width >= 134
+        && let Load::Ready(boot) = &app.boot
+        && boot.gpu.vram_total_mb > 0.0
+    {
+        format!(
+            "VRAM {:.1}/{:.1}G  ",
+            boot.gpu.vram_allocated_mb / 1024.0,
+            boot.gpu.vram_total_mb / 1024.0
+        )
     } else {
-        format!("{} ", status.0)
+        String::new()
     };
-    right(f, a, 0, &tag, Style::new().fg(status.1).bold());
+    let (tag, tag_color) = if width >= 100 {
+        if app.trade_enabled {
+            (format!("{vram_chip}{}  ARMED·TRADE ", status.0), p.gold)
+        } else {
+            (format!("{vram_chip}{}  READ ONLY ", status.0), status.1)
+        }
+    } else {
+        (format!("{} ", status.0), status.1)
+    };
+    right(f, a, 0, &tag, Style::new().fg(tag_color).bold());
+
     if app.view == View::Alpaca {
         let mode = match &app.broker {
             Load::Ready(b) if b.connected => b.mode.to_ascii_uppercase(),
             _ => "NO ACCOUNT".into(),
         };
-        let color = if mode == "LIVE" { RED } else { GOLD };
+        let color = if mode == "LIVE" { p.red } else { p.gold };
+        let desc = if app.trade_enabled {
+            "  │  Account inspector · ARMED"
+        } else {
+            "  │  Account inspector · read only"
+        };
         line(
             f,
             a,
@@ -194,7 +303,7 @@ fn header(f: &mut Frame, a: Rect, app: &App) {
             Line::from(vec![
                 " ALPACA  ".bold(),
                 mode.fg(color).bold(),
-                "  │  Account inspector · read only".fg(SUB),
+                desc.fg(p.sub),
             ]),
         );
         if a.width > 80
@@ -205,13 +314,69 @@ fn header(f: &mut Frame, a: Rect, app: &App) {
                 a,
                 1,
                 &format!("Checked {}s ago ", t.elapsed().as_secs()),
-                SUB,
+                p.sub,
             );
         }
         return;
     }
+    if app.view == View::Gpu {
+        let summary = match &app.boot {
+            Load::Ready(b) => format!(
+                " GPU TELEMETRY  │  {}  │  VRAM {:.0}/{:.0} MB  │  Chronos-3 + TimesFM 3.0",
+                if b.hardware.gpu_name.is_empty() {
+                    b.hardware.device.to_ascii_uppercase()
+                } else {
+                    b.hardware.gpu_name.clone()
+                },
+                b.gpu.vram_allocated_mb,
+                b.gpu.vram_total_mb
+            ),
+            Load::Loading => " GPU TELEMETRY  │  Querying /api/boot/status…".into(),
+            Load::Error(_) => " GPU TELEMETRY  │  Backend status unavailable".into(),
+            Load::Idle => " GPU TELEMETRY  │  Press r to refresh".into(),
+        };
+        line(f, a, 1, summary.fg(p.text));
+        return;
+    }
+    if app.view == View::Depth {
+        let d = &app.depth;
+        let state_label = if app.demo {
+            "DEMO L2"
+        } else if d.connected {
+            "BINANCE L2 · 100ms"
+        } else {
+            "CONNECTING"
+        };
+        let state_color = if d.connected { p.green } else { p.gold };
+        line(
+            f,
+            a,
+            1,
+            Line::from(vec![
+                format!(" L2 ORDERBOOK  │  {}  │  ", app.key.symbol)
+                    .fg(p.white)
+                    .bold(),
+                state_label.fg(state_color).bold(),
+                format!(
+                    "  │  SPREAD {:.2} bps  │  OFI {:+.2}",
+                    d.spread_bps(),
+                    d.ofi
+                )
+                .fg(p.text),
+            ]),
+        );
+        return;
+    }
     if app.view == View::Backtest {
         let b = &app.lab;
+        let scope = if b.strategy.is_portfolio() {
+            format!(
+                "PORTFOLIO ({} SYMS)",
+                b.chart.market.default_portfolio().len()
+            )
+        } else {
+            b.chart.symbol.clone()
+        };
         line(
             f,
             a,
@@ -219,44 +384,55 @@ fn header(f: &mut Frame, a: Rect, app: &App) {
             format!(
                 " {}  │  {}  │  {}  │  {}  │  {}d",
                 b.chart.market.name().to_uppercase(),
-                b.chart.symbol,
+                scope,
                 b.strategy.name(),
                 b.chart.interval,
                 b.chart.days
             )
-            .fg(TEXT),
+            .fg(p.text),
         );
         return;
     }
     let mut bar = vec![
         format!(" {} ", app.key.market.name().to_uppercase()).bold(),
-        "│ LOCAL SIM ".fg(SUB),
+        "│ LOCAL SIM ".fg(p.sub),
     ];
     if let Some(s) = &app.feed {
-        bar.push("│ EQ ".fg(SUB));
+        bar.push("│ EQ ".fg(p.sub));
         let equity = num(s.capital, 2);
-        bar.push(format!("${equity} ").fg(TEXT));
+        bar.push(format!("${equity} ").fg(p.text));
         if width >= 72 {
-            bar.push("│ P&L ".fg(SUB));
-            bar.push(format!("{:+.2} ", s.total_pnl).fg(sign(s.total_pnl)));
+            bar.push("│ P&L ".fg(p.sub));
+            bar.push(format!("{:+.2} ", s.total_pnl).fg(p.sign(s.total_pnl)));
         }
         if width >= 95 {
-            bar.push("│ DD ".fg(SUB));
-            bar.push(format!("{:.2}%/{:.0}% ", s.drawdown_pct, s.max_drawdown_limit_pct).fg(TEXT));
+            bar.push("│ DD ".fg(p.sub));
+            bar.push(
+                format!("{:.2}%/{:.0}% ", s.drawdown_pct, s.max_drawdown_limit_pct).fg(p.text),
+            );
         }
         if s.kill_switch_active {
-            bar.push(" HALTED ".fg(BLACK).bg(RED).bold());
+            bar.push(" HALTED ".fg(p.bg).bg(p.red).bold());
         } else if width >= 112 {
             bar.push(if s.auto_trade_enabled {
-                "│ AUTO ON ".fg(GOLD)
+                "│ AUTO ON ".fg(p.gold)
             } else {
-                "│ AUTO OFF ".fg(SUB)
+                "│ AUTO OFF ".fg(p.sub)
             });
         }
+        if !app.alerts.is_empty() && width >= 122 {
+            let armed = app.alerts.iter().filter(|r| !r.triggered).count();
+            bar.push(format!("│ ALERTS {armed}/{} ", app.alerts.len()).fg(p.gold));
+        }
     } else {
-        bar.push("│ No snapshot ".fg(SUB));
+        bar.push("│ No snapshot ".fg(p.sub));
     }
-    let period = format!(" {}  {}d ", app.key.interval, app.key.days);
+    let period = format!(
+        " {}  {}d  {} ",
+        app.key.interval,
+        app.key.days,
+        app.theme.name().to_ascii_uppercase()
+    );
     line(
         f,
         Rect {
@@ -266,14 +442,14 @@ fn header(f: &mut Frame, a: Rect, app: &App) {
         1,
         Line::from(bar),
     );
-    right(f, a, 1, &period, TEXT);
+    right(f, a, 1, &period, p.text);
 }
 
-fn status(app: &App) -> (String, Color) {
+fn status(app: &App, p: Palette) -> (String, Color) {
     if !app.notice.is_empty() {
-        return (app.notice.clone(), GOLD);
+        return (app.notice.clone(), p.gold);
     }
-    if app.view != View::Alpaca {
+    if !matches!(app.view, View::Alpaca | View::Gpu) {
         if let Some(err) = &app.feed_error {
             return (
                 format!(
@@ -284,7 +460,7 @@ fn status(app: &App) -> (String, Color) {
                         "OFFLINE"
                     }
                 ),
-                RED,
+                p.red,
             );
         }
         if let Some(s) = &app.feed
@@ -292,18 +468,18 @@ fn status(app: &App) -> (String, Color) {
         {
             return (
                 format!("Local simulation halted · {}", s.kill_switch_reason),
-                RED,
+                p.red,
             );
         }
     }
     if app.view == View::Desk {
         if let Some(err) = &app.history_error {
-            return (format!("History · {err}"), RED);
+            return (format!("History · {err}"), p.red);
         }
         if app.forecast_visible {
             match &app.forecast {
-                Load::Loading => return (format!("Computing {} forecast…", app.model), GOLD),
-                Load::Error(e) => return (format!("Forecast · {e}"), RED),
+                Load::Loading => return (format!("Computing {} forecast…", app.model), p.gold),
+                Load::Error(e) => return (format!("Forecast · {e}"), p.red),
                 Load::Ready(_)
                     if app.cursor == 0
                         && !app.bars.is_empty()
@@ -312,13 +488,13 @@ fn status(app: &App) -> (String, Color) {
                     return (
                         "Forecast and chart times differ · r refreshes history, /fc recomputes"
                             .into(),
-                        GOLD,
+                        p.gold,
                     );
                 }
                 Load::Ready(fc) if fc.is_fallback => {
                     return (
                         format!("Statistical fallback · {}", fc.fallback_reason),
-                        GOLD,
+                        p.gold,
                     );
                 }
                 _ => {}
@@ -327,13 +503,13 @@ fn status(app: &App) -> (String, Color) {
         if app.loading_history {
             return (
                 format!("Loading {} {} history…", app.key.symbol, app.key.interval),
-                SUB,
+                p.sub,
             );
         }
         if app.feed.is_some() && app.quote().is_none() {
             return (
                 "History only · ticker is outside the server watchlist".into(),
-                GOLD,
+                p.gold,
             );
         }
     }
@@ -343,35 +519,37 @@ fn status(app: &App) -> (String, Color) {
     };
     if app.demo {
         (
-            format!("DEMO · sample data only   /{ticker}   /tf 1h 30d   /fc ensemble"),
-            SUB,
+            format!(
+                "DEMO · sample data   /{ticker}   /fib   /grid   /portfolio   /alert btc > 52000"
+            ),
+            p.sub,
         )
     } else {
         (
             format!(
-                "Press / for commands   ·   {ticker}   ·   tf 1h 30d   ·   fc ensemble   ·   risk"
+                "Press / for commands · {ticker} · fib · osc rsi · grid · portfolio · theme · alert"
             ),
-            SUB,
+            p.sub,
         )
     }
 }
 
-fn footer(f: &mut Frame, a: Rect, app: &App) {
+fn footer(f: &mut Frame, p: Palette, a: Rect, app: &App) {
     f.buffer_mut()
-        .set_style(Rect { height: 1, ..a }, Style::new().bg(STRIP));
+        .set_style(Rect { height: 1, ..a }, Style::new().bg(p.strip));
     if app.prompt.active {
-        let p = &app.prompt;
-        let mut before = &p.text[..p.cursor];
+        let pr = &app.prompt;
+        let mut before = &pr.text[..pr.cursor];
         while before.width() + 4 >= a.width as usize {
             before = &before[before.chars().next().unwrap().len_utf8()..];
         }
         let mut spans = vec![
-            " ❯ ".fg(GOLD),
-            before.fg(WHITE),
-            p.text[p.cursor..].fg(WHITE),
+            " ❯ ".fg(p.gold),
+            before.fg(p.white),
+            pr.text[pr.cursor..].fg(p.white),
         ];
-        if let Some(word) = p.suggestion(app.symbols()) {
-            spans.push(format!("  ⇥ {word}").fg(SUB));
+        if let Some(word) = pr.suggestion(app.symbols()) {
+            spans.push(format!("  ⇥ {word}").fg(p.sub));
         }
         line(f, a, 0, Line::from(spans));
         f.set_cursor_position((a.x + 3 + before.width() as u16, a.y));
@@ -379,37 +557,39 @@ fn footer(f: &mut Frame, a: Rect, app: &App) {
             f,
             a,
             1,
-            " Enter run    Tab complete    ↑↓ history    Esc cancel".fg(SUB),
+            " Enter run    Tab complete    ↑↓ history    Esc cancel".fg(p.sub),
         );
         return;
     }
-    let (msg, color) = status(app);
-    line(f, a, 0, Line::from(vec![" ❯ ".fg(TEXT), msg.fg(color)]));
+    let (msg, color) = status(app, p);
+    line(f, a, 0, Line::from(vec![" ❯ ".fg(p.text), msg.fg(color)]));
     if app.overlay == Some(Overlay::Ledger) {
         line(
             f,
             a,
             1,
-            " ↑↓ Scroll   Home/End First/last   p or Esc Return   q Quit".fg(SUB),
+            " ↑↓ Scroll   Home/End First/last   p or Esc Return   q Quit".fg(p.sub),
         );
         return;
     }
     let hints = match app.view {
-        View::Desk if a.width >= 125 => {
-            " ↑↓ Symbol  m Market  t TF  d Days  c Chart  e EMA  f Forecast  ←→ Inspect  +/- Zoom  z Full  p Ledger"
+        View::Desk if a.width >= 132 => {
+            " ↑↓ Sym  m Mkt  t TF  c OHLC  e EMA  i Fib  v Ovly  o Osc  g Grid  f FC  w Theme  p Ledger"
         }
-        View::Desk if a.width >= 90 => {
-            " ↑↓ Symbol  m Mkt  t TF  d Days  c Chart  e EMA  f FC  p Ledger"
+        View::Desk if a.width >= 104 => {
+            " ↑↓ Sym  m Mkt  t TF  c OHLC  e EMA  i Fib  o Osc  g Grid  f FC  p Ledger"
         }
         View::Desk if a.width >= 78 => " ↑↓ Symbol  m Mkt  t TF  c Chart  e EMA  f FC  p Ledger",
         View::Desk => " ↑↓ Symbol  m Mkt  t TF  c Chart  f FC",
-        View::Markets if a.width < 76 => " ↑↓ Select  Enter Desk  m Mkt  r Retry",
-        View::Markets => " ↑↓ Select    Enter Desk    m Market    r Reconnect",
-        View::Backtest if a.width >= 94 => {
-            " ↑↓ Symbol   m Market   t Interval   d Days   a Strategy   Enter Run"
+        View::Markets if a.width < 76 => " ↑↓ Select  Enter Desk  o Sort  m Mkt",
+        View::Markets => " ↑↓ Select   Enter Desk   o Sort   m Market   w Theme   r Reconnect",
+        View::Depth => " ↑↓ Symbol   m Market   w Theme   r Reconnect L2",
+        View::Backtest if a.width >= 96 => {
+            " ↑↓ Symbol  m Mkt  t TF  d Days  a Strategy  P Portfolio  Enter Run"
         }
-        View::Backtest => " t TF   d Days   a Strategy   Enter Run",
-        View::Alpaca => " ↑↓ Scroll    r Refresh account",
+        View::Backtest => " t TF  d Days  a Strategy  P Port  Enter Run",
+        View::Alpaca => " ↑↓ Scroll    r Refresh account    w Theme",
+        View::Gpu => " r Refresh GPU & VRAM telemetry    w Theme",
     };
     let end = " / Cmd  ? Help  q Quit ";
     line(
@@ -419,80 +599,229 @@ fn footer(f: &mut Frame, a: Rect, app: &App) {
             ..a
         },
         1,
-        hints.fg(SUB),
+        hints.fg(p.sub),
     );
-    right(f, a, 1, end, TEXT);
+    right(f, a, 1, end, p.text);
 }
 
-fn overlay(f: &mut Frame, app: &App, overlay: Overlay) {
+fn overlay(f: &mut Frame, p: Palette, app: &App, layer: &Overlay) {
     let screen = f.area();
-    let (title, width, height) = match overlay {
+    let (title, width, height, border) = match layer {
         Overlay::Ledger => return,
-        Overlay::Risk => ("LOCAL RISK  ·  Esc close", 48, 15),
-        Overlay::Help => ("QUANTIVISION  ·  KEYBOARD  ·  Esc close", 76, 19),
+        Overlay::Risk => ("LOCAL RISK  ·  Esc close", 48, 15, p.rule),
+        Overlay::Alerts => ("PRICE & RSI ALERTS  ·  Esc close", 68, 16, p.gold),
+        Overlay::ConfirmTrade(_) => ("CONFIRM EXECUTION  ·  2-STEP GUARD", 62, 13, p.red),
+        Overlay::Help => (
+            "QUANTIVISION  ·  KEYBOARD & COMMANDS  ·  Esc close",
+            78,
+            22,
+            p.rule,
+        ),
     };
     let a = screen.inner(Margin::new(
         screen.width.saturating_sub(width) / 2,
         screen.height.saturating_sub(height) / 2,
     ));
     f.render_widget(Clear, a);
-    f.buffer_mut().set_style(a, Style::new().bg(BLACK).fg(TEXT));
-    let inner = panel(f, a, title);
-    if overlay == Overlay::Risk {
-        desk::risk(f, inner, app);
-        return;
-    }
-    for (i, (key, description)) in [
-        ("1–4 / F1–F4", "Desk, Markets, Backtest, Alpaca"),
-        ("↑↓  j/k  m", "Select ticker · m switches markets"),
-        ("t  d  r", "Interval · days · refresh"),
-        ("c  e  z  +/-", "Line/candles · EMA 9/21 · expand · zoom"),
-        ("←→  PgUp/Dn", "Inspect bars · End returns to latest"),
-        ("f  /fc off", "Show or hide 24 forecast bars"),
-        ("a  Enter", "Backtest strategy · run"),
-        ("/  :  Ctrl+K", "Command · Tab completes · ↑↓ history"),
-        ("p  /ledger", "Positions and recent closed trades"),
-        ("stocks NVDA", "Change market and ticker"),
-        ("tf 1h 30d", "Set interval and lookback"),
-        ("fc ensemble", "Also chronos3 or timesfm"),
-        ("fc fomc volatility", "Request a scenario adjustment"),
-        ("backtest btc 90d", "Choose adaptive, carry or ml"),
-        ("risk", "Local paper ledger limits"),
-        ("q  Ctrl+C", "Quit · no order submission"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        line(
-            f,
-            inner,
-            i as u16,
-            Line::from(vec![format!("{key:<20}").fg(GOLD), description.fg(TEXT)]),
-        );
+    f.buffer_mut()
+        .set_style(a, Style::new().bg(p.bg).fg(p.text));
+    let inner = panel_accent(f, p, a, title, border);
+    match layer {
+        Overlay::Ledger => {}
+        Overlay::Risk => desk::risk(f, p, inner, app),
+        Overlay::Alerts => {
+            if app.alerts.is_empty() {
+                line(f, inner, 0, "No active alerts configured.".fg(p.sub));
+            } else {
+                for (i, rule) in app
+                    .alerts
+                    .iter()
+                    .take(inner.height.saturating_sub(4) as usize)
+                    .enumerate()
+                {
+                    let (badge, color) = if rule.triggered {
+                        ("TRIGGERED", p.gold)
+                    } else {
+                        ("ARMED", p.green)
+                    };
+                    pair(f, p, inner, i as u16, &rule.label(), badge, color);
+                }
+            }
+            let base = inner.height.saturating_sub(4);
+            line(f, inner, base, "COMMANDS".fg(p.white).bold());
+            line(
+                f,
+                inner,
+                base + 1,
+                "/alert btc > 52000    ·  /alert rsi < 30".fg(p.gold),
+            );
+            line(
+                f,
+                inner,
+                base + 2,
+                "/alert reset          ·  /alert clear".fg(p.sub),
+            );
+        }
+        Overlay::ConfirmTrade(action) => {
+            let (headline, detail, target) = match action {
+                TradeAction::Open {
+                    market,
+                    symbol,
+                    side,
+                    alpaca_paper,
+                } => (
+                    format!("SUBMIT {side} MARKET ORDER"),
+                    format!(
+                        "Market: {}   Symbol: {symbol}",
+                        market.name().to_uppercase()
+                    ),
+                    if *alpaca_paper {
+                        "Execution target: ALPACA PAPER"
+                    } else {
+                        "Execution target: LOCAL SIMULATOR"
+                    },
+                ),
+                TradeAction::Close {
+                    market,
+                    symbol,
+                    alpaca_paper,
+                } => (
+                    format!("CLOSE OPEN POSITION · {symbol}"),
+                    format!("Market: {}", market.name().to_uppercase()),
+                    if *alpaca_paper {
+                        "Execution target: ALPACA PAPER"
+                    } else {
+                        "Execution target: LOCAL SIMULATOR"
+                    },
+                ),
+                TradeAction::KillSwitch { market, trigger } => (
+                    if *trigger {
+                        "TRIGGER EMERGENCY KILL SWITCH".into()
+                    } else {
+                        "RESET KILL SWITCH".into()
+                    },
+                    format!("Market: {}", market.name().to_uppercase()),
+                    "Halts / resumes automated trading on backend",
+                ),
+            };
+            line(f, inner, 1, headline.fg(p.red).bold());
+            line(f, inner, 3, detail.fg(p.white));
+            line(f, inner, 4, target.fg(p.gold));
+            line(
+                f,
+                inner,
+                6,
+                "Press [Y] or [Enter] to CONFIRM execution"
+                    .fg(p.green)
+                    .bold(),
+            );
+            line(f, inner, 7, "Press [N] or [Esc] to CANCEL".fg(p.sub));
+        }
+        Overlay::Help => {
+            for (i, (key, description)) in [
+                (
+                    "1–6 / F1–F6",
+                    "Desk, Markets, Depth L2, Backtest, Alpaca, GPU",
+                ),
+                (
+                    "↑↓  j/k  m  Mouse",
+                    "Select ticker · m switches market · click & scroll",
+                ),
+                (
+                    "t  d  r  w",
+                    "Interval · days · refresh · cycle theme (Noir/Slate/Amber)",
+                ),
+                (
+                    "c  e  i  v",
+                    "OHLC · EMA 9/21 · Auto-Fib GP · VWAP/BB/VP overlays",
+                ),
+                (
+                    "o  g  z  +/-",
+                    "Oscillator (VOL/RSI/MACD/SQZ) · 2×2 Grid · Full · Zoom",
+                ),
+                ("←→  PgUp/Dn  End", "Inspect bars · End returns to live bar"),
+                (
+                    "f  /fc ensemble",
+                    "Toggle 24-bar AI forecast (Chronos-3 + TimesFM 3.0)",
+                ),
+                (
+                    "a  P  Enter",
+                    "Backtest strategy · P Portfolio Lab · Enter run",
+                ),
+                (
+                    "o (Markets)",
+                    "Sort screener by SYM / CHG% / PRICE / RSI / SIG",
+                ),
+                (
+                    "A  /alert",
+                    "Price & RSI alerts with bell (e.g. /alert btc > 52000)",
+                ),
+                (
+                    "p  /ledger  /risk",
+                    "Positions & closed trades · local risk limits",
+                ),
+                ("/  :  Ctrl+K", "Command bar · Tab completes · ↑↓ history"),
+                (
+                    "/portfolio 90d ml",
+                    "Multi-asset walk-forward portfolio backtest",
+                ),
+                (
+                    "/theme noir|amber",
+                    "Persist color theme & overlay preferences",
+                ),
+                (
+                    "b  s  x  K",
+                    "Orders & Kill Switch (requires --trade + 2-step confirm)",
+                ),
+                (
+                    "E  /exec alpaca",
+                    "Toggle Local Sim vs Alpaca Paper (in --trade mode)",
+                ),
+                ("q  Ctrl+C", "Quit · QuantiVision (quantivision.ca)"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                line(
+                    f,
+                    inner,
+                    i as u16,
+                    Line::from(vec![
+                        format!("{key:<20}").fg(p.gold),
+                        description.fg(p.text),
+                    ]),
+                );
+            }
+        }
     }
 }
 
 pub fn render(f: &mut Frame, app: &App) {
+    let p = Palette::for_theme(app.theme);
     let a = f.area();
-    f.buffer_mut().set_style(a, Style::new().bg(BLACK).fg(TEXT));
+    f.buffer_mut()
+        .set_style(a, Style::new().bg(p.bg).fg(p.text));
     if a.width < 64 || a.height < 18 {
         f.render_widget(
-            Paragraph::new("QuantiVision\nResize to at least 64 × 18.\nPress q to quit.").fg(GOLD),
+            Paragraph::new("QuantiVision\nResize to at least 64 × 18.\nPress q to quit.")
+                .fg(p.gold),
             a,
         );
         return;
     }
-    header(f, a, app);
+    header(f, p, a, app);
     let content = Rect::new(a.x, a.y + 2, a.width, a.height - 4);
     match app.view {
-        View::Desk if app.overlay == Some(Overlay::Ledger) => desk::ledger(f, content, app),
-        View::Desk => desk::draw(f, content, app),
-        View::Markets => views::markets(f, content, app),
-        View::Backtest => views::backtest(f, content, app),
-        View::Alpaca => views::alpaca(f, content, app),
+        View::Desk if app.overlay == Some(Overlay::Ledger) => desk::ledger(f, p, content, app),
+        View::Desk => desk::draw(f, p, content, app),
+        View::Markets => views::markets(f, p, content, app),
+        View::Depth => views::depth(f, p, content, app),
+        View::Backtest => views::backtest(f, p, content, app),
+        View::Alpaca => views::alpaca(f, p, content, app),
+        View::Gpu => views::gpu(f, p, content, app),
     }
-    footer(f, Rect::new(a.x, a.bottom() - 2, a.width, 2), app);
-    if let Some(layer) = app.overlay {
-        overlay(f, app, layer);
+    footer(f, p, Rect::new(a.x, a.bottom() - 2, a.width, 2), app);
+    if let Some(layer) = &app.overlay {
+        overlay(f, p, app, layer);
     }
 }

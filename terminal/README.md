@@ -1,6 +1,6 @@
 # QuantiVision for the terminal
 
-This read-only Rust client uses [Ratatui 0.30.2](https://ratatui.rs/) and the existing QuantiVision dashboard API. You can keep the React dashboard open alongside it. Navigation and ticker selection stay local to each terminal.
+This Rust terminal client uses [Ratatui 0.30.2](https://ratatui.rs/) and the QuantiVision dashboard API — plus a native Rust WebSocket L2 orderbook stream for crypto pairs. You can keep the React web terminal open alongside it; navigation, overlays, alerts, themes, and ticker selection stay local to each terminal.
 
 ![The AAPL demo on the Desk, with candlesticks, EMA overlays, forecast bands, positions and risk limits](docs/desk.png)
 
@@ -12,11 +12,13 @@ Run these commands from the repository root with Rust 1.88 or newer and Cargo. A
 cargo run --locked -- --demo
 ```
 
-**Demo mode is offline.** It uses fixed sample quotes, an illustrative forecast and an example report. No broker, GPU, Python packages or running server are needed. Try `↓` to select ETH, `c` to switch to candles, `e` to show moving averages and `←` to inspect a previous bar. Press `End` to return to the latest bar, `?` to see the keys and `q` to quit.
+**Demo mode is offline.** It uses fixed sample quotes, an illustrative forecast, synthetic L2 orderbook & tape, GPU telemetry, and example single-asset & portfolio reports. No broker, GPU, Python packages or running server are needed. Try `↓` to select ETH, `c` for candles, `i` for Auto-Fibonacci + Golden Pocket, `o` to cycle RSI/MACD/Squeeze oscillators, `g` for the 2×2 Multi-Chart Matrix, `w` to switch themes (Noir / Slate / Amber), `3` for Depth L2, `6` for GPU telemetry, `?` for keys, and `q` to quit.
 
-To reproduce the preview, run `cargo run --locked -- --demo --market stocks` at 128 × 34, then press `c` and `e`.
+On Windows, build once with `cargo build --locked --release` and launch directly from PowerShell:
 
-On Windows, build once with `cargo build --locked --release` and launch the demo directly from PowerShell with `.\target\release\quantivision.exe --demo`.
+```powershell
+.\target\release\quantivision.exe --demo
+```
 
 ## Connect to the dashboard
 
@@ -31,71 +33,95 @@ Start the client in another shell. The React development server is optional.
 ```sh
 cargo run --locked --release
 cargo run --locked --release -- --market stocks --symbol NVDA --timeframe 1h --days 30
+cargo run --locked --release -- --theme amber
 ```
 
 The default API is `http://127.0.0.1:8000`. Change it with `--server` or `QV_SERVER`. An HTTPS base URL selects WSS automatically. Only connect to a trusted dashboard. The Rust client does not read the backend's credentials.
 
-**Read-only scope.** The terminal can request history, forecasts, backtests and account snapshots. It has no order entry, rebalance, kill-switch or broker-flatten action. The server independently manages its own feeds, cache, model loading, simulation and persistence. The Desk displays that local simulation. Alpaca displays the separately configured account and identifies paper or live mode when connected.
+### Read-only by default · opt-in `--trade` mode
+
+By default the terminal is **strictly read-only** (`READ ONLY` badge in the header): order entry, position close, and kill-switch commands are blocked. To enable manual execution and emergency kill-switch controls, launch explicitly with `--trade`:
+
+```sh
+cargo run --locked --release -- --trade
+```
+
+When `--trade` is active, the header displays `ARMED·TRADE`, and every order (`b` Buy/Long, `s` Short, `x` Close, `K` Kill Switch, or `/buy`, `/short`, `/close`, `/kill`) requires **2-step confirmation** (`Y` / `Enter` to confirm, `N` / `Esc` to cancel). Press `E` or run `/exec local|alpaca` to switch between Local Sim and Alpaca Paper.
+
+## Views & Features
+
+- **1 · Desk**: Price / OHLC candlesticks, **Auto-Fibonacci + Golden Pocket (`0.618–0.650`)**, **VWAP**, **Bollinger Bands**, **EMA 9/21**, **Volume Profile (`POC/VAH/VAL`)**, live **Position Entry / SL / TP** lines, **24-bar AI Forecast** (Chronos-3 Base + TimesFM 3.0), switchable lower sub-pane (**Volume**, **RSI(14)**, **MACD**, **Squeeze**), and **2×2 Multi-Chart Matrix (`g`)**.
+- **2 · Markets**: Sortable live screener (`o` cycles `SYM`, `CHG%`, `PRICE`, `RSI`, `SIG`) with inline Unicode sparklines (`TREND`) and a bottom feed sparkline.
+- **3 · Depth (L2)**: Direct Rust `tokio-tungstenite` Binance `@depth20@100ms` + `@aggTrade` stream with 15-level bid/ask ladder, cumulative depth bars, spread (bps), rolling top-5 OFI imbalance meter, and scrolling live trade tape with whale (`★`) markers.
+- **4 · Backtest**: Single-asset (`adaptive`, `carry_trend`, `ml_walkforward`) and **Multi-Asset Portfolio Backtest Lab** (`portfolio`, `portfolio_ml`) with walk-forward OOS folds, Rank IC, maker/taker fill breakdown, and per-symbol P&L attribution bars.
+- **5 · Alpaca**: Broker account inspector (equity, cash, day P&L, buying power, open positions, and open orders).
+- **6 · GPU**: Live hardware & VRAM telemetry from `GET /api/boot/status` showing CUDA device, VRAM utilization meter, Chronos-3 Base & TimesFM 3.0 GPU residency, and market feed progress.
+- **Mouse, Alerts & Themes**: Full mouse support (click tabs, click watchlist/markets rows, scroll-wheel zoom), price & RSI alerts with terminal bell (`/alert btc > 52000`, `/alert rsi < 30`), 3 color themes (**Noir** Black & Silver default, **Slate**, **Amber**), and persisted user preferences (`config.json`).
 
 ## Keyboard
 
 | Key | Action |
 | --- | --- |
-| `1`–`4` or `F1`–`F4` | Desk, Markets, Backtest, Alpaca |
+| `1`–`6` or `F1`–`F6` | Desk, Markets, Depth L2, Backtest, Alpaca, GPU |
 | `Tab` / `Shift+Tab` | Next or previous view |
-| `↑` / `↓` or `k` / `j` | Select a watchlist symbol or scroll the Alpaca tables |
-| `Enter` | Open the selected market, run the configured backtest or refresh Alpaca |
+| `↑` / `↓` or `k` / `j` | Select a watchlist symbol or scroll tables |
+| `Mouse click` / `Scroll` | Click header tabs or watchlist/markets rows · scroll to zoom |
+| `Enter` | Open selected market, run backtest, or refresh Alpaca / GPU |
 | `m` | Switch between crypto and stocks |
 | `t` / `d` | Cycle the bar interval or the current view's lookback |
 | `c` / `z` | Toggle candlesticks or expand the chart |
-| `e` | Toggle the 9- and 21-bar exponential moving averages (EMAs) |
-| `p` | Expand local positions and closed trades. Use the arrows, `Home` and `End` to browse. |
+| `e` | Toggle EMA 9 / 21 |
+| `i` | Toggle Auto-Fibonacci retracement & Golden Pocket (`0.618–0.650`) |
+| `v` | Cycle institutional overlays (`VWAP` → `VWAP+BB` → `VWAP+BB+VP` → `Off`) |
+| `o` | Cycle Desk oscillator (`VOL` / `RSI` / `MACD` / `SQZ`) or Markets sort order |
+| `g` | Toggle 2×2 Multi-Chart Matrix on the Desk |
+| `w` | Cycle color theme (`Noir` Black & Silver → `Slate` → `Amber`) |
+| `A` | Open the Price & RSI Alerts overlay |
+| `p` | Expand local positions and closed trades (`↑↓`, `Home`, `End`) |
 | `+` / `-` | Zoom in or out |
-| `←` / `→` | Inspect individual bars |
-| `Page Up` / `Page Down` | Move 20 bars at a time |
+| `←` / `→` / `PgUp` / `PgDn` | Inspect individual bars (1 or 20 bars at a time) |
 | `Home` / `End` | Oldest or newest loaded bar |
-| `f` | Request a forecast or hide the current one |
-| `a` | Cycle backtest strategies |
-| `r` | Reload Desk history, reconnect Markets or refresh Alpaca |
+| `f` | Request a 24-bar AI forecast or hide the current one |
+| `a` / `P` | Cycle backtest strategies / toggle Multi-Asset Portfolio mode |
+| `r` | Reload history, reconnect L2/feed, or refresh Alpaca / GPU telemetry |
+| `b` / `s` / `x` / `K` / `E` | Buy / Short / Close / Kill Switch / Exec target (requires `--trade`) |
 | `/`, `:` or `Ctrl+K` | Open the command line |
 | `?` / `Esc` | Show help or dismiss a panel and reset the chart |
 | `q` or `Ctrl+C` | Quit |
 
-In the command line use `Tab` for the suggested completion, `↑` and `↓` for session history, `Ctrl+U` to clear, `Enter` to submit and `Esc` to cancel.
+In the command line use `Tab` for completion, `↑` and `↓` for session history, `Ctrl+U` to clear, `Enter` to submit and `Esc` to cancel.
 
 | Command | Effect |
 | --- | --- |
 | `btc`, `eth`, `sol` | Select a streamed ticker in the active market |
 | `stocks AAPL` / `crypto BTC` | Change market and ticker |
 | `symbol AMD` | Request history in the current market, even outside its streamed watchlist |
-| `tf 1h 30d` / `days 30d` | Set the bar interval or lookback. The Desk accepts 1–365 days and Backtest accepts 30–2,000 days. |
+| `tf 1h 30d` / `days 30d` | Set bar interval or lookback (Desk: 1–365d; Backtest: 30–2,000d) |
 | `candles` / `line` | Choose a chart style |
-| `ema on` / `ema off` | Show or hide both moving averages |
-| `fc chronos3`, `fc timesfm`, `fc ensemble` | Request 24 forecast bars with the chosen model |
-| `fc fomc volatility` | Pass a scenario note to the current model. The backend applies a keyword-based adjustment. |
-| `fc off` | Hide projections |
-| `risk` | Inspect the local simulated ledger and limits |
-| `ledger` | Inspect positions and the 50 most recent closed trades received from the server |
-| `backtest btc 90d adaptive` | Run a single-asset backtest for the selected interval |
-| `desk`, `markets`, `backtest`, `alpaca` | Open a view |
-
-### Reading the data
-
-- **Feed.** `● WS` indicates a dashboard connection. Ticker change is measured from the backend's initial reference price. Stream signals use 1-minute crypto bars or 5-minute stock bars. The Desk shows the chart interval separately. The server can update indicators during an unfinished candle. The Desk and Markets hide trade signals when the feed stalls, disconnects or sends old quotes.
-- **History.** Supported intervals are `1m`, `5m`, `15m`, `1h`, `4h` and `1d`. The chart requests up to 3,000 bars. It replaces updates at the same timestamp and builds larger crypto bars from consecutive 1-minute data. Other stock intervals follow the history API's session boundaries. Times use UTC. If the server falls back to cached history, inspect the bar timestamp. `OLD` marks a quote older than two feed intervals, including outside market hours.
-- **Moving averages.** The terminal uses the selected chart's closing prices, including bars outside the visible window. Each EMA starts with the mean of its first 9 or 21 bars. A dash means there are too few bars. Missing crypto intervals restart the calculation. Stock session breaks do not. The labels follow the cursor as you inspect earlier bars.
-- **Forecast.** The three paths show the 10th, 50th and 90th percentiles. On a 15-minute chart, 24 projected bars span six hours. The display labels the statistical EWMA fallback and hides a forecast if its time origin no longer matches the chart. Use `r` and then `/fc` to fetch fresh data.
-- **Backtest.** Choose `adaptive`, `carry` (crypto only) or `ml` for walk-forward validation. Use `--view backtest --days 180` to open the setup for 180 days. Press Enter to run it. The Desk and Backtest share the bar interval and keep separate lookbacks. The API accepts 30–2,000 days and 200–5,000 requested bars. Provider limits and cached data may change actual coverage. The results show bars processed where available. Connected requests set `allow_synthetic=false`.
-- **Connectivity.** The last snapshot stays visible with a stale or offline warning during a disconnect. Reconnects back off to 20 seconds. No demo data is substituted. Alpaca reads occur only on opening or refreshing that tab.
+| `ema`, `fib`, `vwap`, `bb`, `vp` | Toggle individual chart overlays (`on` / `off` optional) |
+| `overlay all` / `overlay off` | Enable or disable all technical overlays at once |
+| `osc vol\|rsi\|macd\|sqz` | Select the lower oscillator sub-pane |
+| `grid on` / `grid off` | Toggle the 2×2 Multi-Chart Matrix |
+| `theme noir\|slate\|amber` | Switch and persist the color theme |
+| `sort sym\|chg\|price\|rsi\|sig` | Sort the Markets screener |
+| `alert btc > 52000` / `alert rsi < 30` | Arm a price or RSI alert with bell notification (`alerts`, `alert reset`, `alert clear`) |
+| `fc chronos3`, `fc timesfm`, `fc ensemble` | Request 24 forecast bars with the chosen GPU foundation model |
+| `fc fomc volatility` / `fc off` | Pass a scenario note or hide projections |
+| `backtest btc 90d adaptive` | Run a single-asset backtest (`adaptive`, `carry`, `ml`, `portfolio`, `portfolio_ml`) |
+| `portfolio 90d` / `portfolio 90d ml` | Run a multi-asset cross-sectional portfolio backtest |
+| `buy`, `short`, `close`, `kill`, `reset-kill` | Execution & kill switch with 2-step confirmation (only with `--trade`) |
+| `desk`, `markets`, `depth`, `backtest`, `alpaca`, `gpu` | Switch views |
+| `risk` / `ledger` | Inspect local risk limits or full positions & closed trades |
 
 ## Plain-text snapshots
 
 ```sh
-cargo run --locked -- --demo --snapshot --width 100 --height 28
-cargo run --locked -- --demo --snapshot --command candles
-cargo run --locked -- --demo --snapshot --command "ema on"
-cargo run --locked -- --snapshot --view markets --market stocks
-cargo run --locked -- --snapshot --command "fc ensemble"
+cargo run --locked -- --demo --snapshot --width 120 --height 30
+cargo run --locked -- --demo --snapshot --command "fib on"
+cargo run --locked -- --demo --snapshot --view depth
+cargo run --locked -- --demo --snapshot --view gpu
+cargo run --locked -- --demo --snapshot --command "portfolio 90d ml"
+cargo run --locked -- --demo --snapshot --command "grid on"
 ```
 
 ## Verification
@@ -104,8 +130,10 @@ cargo run --locked -- --snapshot --command "fc ensemble"
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-cargo build --locked
-python -B terminal/tests/dashboard_smoke.py
+cargo build --locked --release
+python -B terminal/tests/dashboard_smoke.py --release
 ```
 
-The Python smoke test uses the real FastAPI routes on a temporary loopback port with generated fixture bars, a temporary database and disabled broker credentials and model downloads. It requires the repository's Python dependencies. To test the optimized binary, build with `cargo build --locked --release` and run `python -B terminal/tests/dashboard_smoke.py --release`.
+The Python smoke test exercises the real FastAPI routes on a temporary loopback port with generated fixture bars, a temporary database, and disabled broker credentials and model downloads.
+
+Built for [QuantiVision](https://www.quantivision.ca/).

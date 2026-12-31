@@ -1,6 +1,13 @@
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
 use clap::ValueEnum;
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use std::time::{Duration, Instant};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
 
 use crate::{
     api::{Request, Update},
@@ -14,11 +21,20 @@ pub enum View {
     #[default]
     Desk,
     Markets,
+    Depth,
     Backtest,
     Alpaca,
+    Gpu,
 }
 
-pub const VIEWS: [View; 4] = [View::Desk, View::Markets, View::Backtest, View::Alpaca];
+pub const VIEWS: [View; 6] = [
+    View::Desk,
+    View::Markets,
+    View::Depth,
+    View::Backtest,
+    View::Alpaca,
+    View::Gpu,
+];
 
 impl View {
     pub fn parse_days(self, input: &str) -> Result<u16, String> {
@@ -37,11 +53,13 @@ impl View {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Overlay {
     Help,
     Risk,
     Ledger,
+    Alerts,
+    ConfirmTrade(TradeAction),
 }
 
 #[derive(Default)]
@@ -66,6 +84,9 @@ impl<T> Load<T> {
 
 pub struct App {
     pub demo: bool,
+    pub trade_enabled: bool,
+    pub alpaca_paper: bool,
+    pub theme: ThemeKind,
     pub view: View,
     pub key: ChartKey,
     pub feed: Option<Snapshot>,
@@ -85,12 +106,25 @@ pub struct App {
     pub report: Load<Report>,
     pub broker: Load<Broker>,
     pub broker_at: Option<Instant>,
+    pub depth: DepthState,
+    pub boot: Load<BootStatus>,
+    pub boot_at: Option<Instant>,
     pub prompt: Prompt,
     pub overlay: Option<Overlay>,
     pub notice: String,
     pub expanded: bool,
+    pub grid_mode: bool,
     pub candles: bool,
     pub ema: bool,
+    pub fib: bool,
+    pub vwap: bool,
+    pub bb: bool,
+    pub vp: bool,
+    pub pos_lines: bool,
+    pub oscillator: Oscillator,
+    pub market_sort: MarketSort,
+    pub alerts: Vec<AlertRule>,
+    pub bell_pending: bool,
     pub zoom: i8,
     pub cursor: usize, // offset back from the newest bar
     pub scroll: usize,
@@ -107,6 +141,9 @@ impl App {
         lab.chart.days = 90;
         let mut app = Self {
             demo,
+            trade_enabled: false,
+            alpaca_paper: false,
+            theme: ThemeKind::Noir,
             view,
             key,
             lab,
@@ -126,12 +163,25 @@ impl App {
             report: Load::Idle,
             broker: Load::Idle,
             broker_at: None,
+            depth: DepthState::default(),
+            boot: Load::Idle,
+            boot_at: None,
             prompt: Prompt::default(),
             overlay: None,
             notice: String::new(),
             expanded: false,
+            grid_mode: false,
             candles: false,
             ema: false,
+            fib: false,
+            vwap: false,
+            bb: false,
+            vp: false,
+            pos_lines: true,
+            oscillator: Oscillator::Volume,
+            market_sort: MarketSort::Symbol,
+            alerts: Vec::new(),
+            bell_pending: false,
             zoom: 0,
             cursor: 0,
             scroll: 0,
@@ -139,8 +189,89 @@ impl App {
             requests: Vec::new(),
         };
         app.request(Request::Feed(app.key.market));
+        if demo {
+            app.inspect_boot();
+        }
         app.switch_view(view);
         app
+    }
+
+    pub fn with_trade(mut self, enabled: bool) -> Self {
+        self.trade_enabled = enabled;
+        self
+    }
+
+    pub fn with_theme(mut self, theme: ThemeKind) -> Self {
+        self.theme = theme;
+        self
+    }
+
+    pub fn take_bell(&mut self) -> bool {
+        std::mem::take(&mut self.bell_pending)
+    }
+
+    pub fn config_path() -> Option<PathBuf> {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return Some(
+                PathBuf::from(appdata)
+                    .join("quantivision")
+                    .join("config.json"),
+            );
+        }
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            return Some(PathBuf::from(xdg).join("quantivision").join("config.json"));
+        }
+        std::env::var_os("HOME").map(|h| {
+            PathBuf::from(h)
+                .join(".config")
+                .join("quantivision")
+                .join("config.json")
+        })
+    }
+
+    pub fn load_user_config(&mut self) {
+        let Some(path) = Self::config_path() else {
+            return;
+        };
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let Ok(cfg) = serde_json::from_str::<UserConfig>(&raw) else {
+            return;
+        };
+        self.theme = cfg.theme;
+        self.candles = cfg.candles;
+        self.ema = cfg.ema;
+        self.fib = cfg.fib;
+        self.vwap = cfg.vwap;
+        self.bb = cfg.bb;
+        self.vp = cfg.vp;
+        self.alerts = cfg.alerts;
+    }
+
+    pub fn save_user_config(&self) {
+        if self.demo {
+            return;
+        }
+        let Some(path) = Self::config_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let cfg = UserConfig {
+            theme: self.theme,
+            candles: self.candles,
+            ema: self.ema,
+            fib: self.fib,
+            vwap: self.vwap,
+            bb: self.bb,
+            vp: self.vp,
+            alerts: self.alerts.clone(),
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&cfg) {
+            let _ = std::fs::write(path, json);
+        }
     }
 
     fn request(&mut self, request: Request) {
@@ -155,11 +286,71 @@ impl App {
         self.feed.iter().flat_map(|snap| snap.coins.keys())
     }
 
+    pub fn sorted_market_symbols(&self) -> Vec<String> {
+        let Some(feed) = &self.feed else {
+            return Vec::new();
+        };
+        let mut items: Vec<(&String, &Quote)> = feed.coins.iter().collect();
+        match self.market_sort {
+            MarketSort::Symbol => {}
+            MarketSort::ChangeDesc => {
+                items.sort_by(|a, b| {
+                    b.1.change_pct
+                        .partial_cmp(&a.1.change_pct)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.0.cmp(b.0))
+                });
+            }
+            MarketSort::PriceDesc => {
+                items.sort_by(|a, b| {
+                    b.1.price
+                        .partial_cmp(&a.1.price)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.0.cmp(b.0))
+                });
+            }
+            MarketSort::RsiDesc => {
+                items.sort_by(|a, b| {
+                    b.1.indicators
+                        .rsi_14
+                        .partial_cmp(&a.1.indicators.rsi_14)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.0.cmp(b.0))
+                });
+            }
+            MarketSort::Signal => {
+                let rank = |dir: &str| match dir {
+                    "BUY" => 0,
+                    "SELL" => 1,
+                    _ => 2,
+                };
+                items.sort_by(|a, b| {
+                    rank(&a.1.signal_direction)
+                        .cmp(&rank(&b.1.signal_direction))
+                        .then_with(|| {
+                            b.1.signal_confidence
+                                .partial_cmp(&a.1.signal_confidence)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .then_with(|| a.0.cmp(b.0))
+                });
+            }
+        }
+        items.into_iter().map(|(s, _)| s.clone()).collect()
+    }
+
     pub fn quote(&self) -> Option<&Quote> {
         self.feed.as_ref()?.coins.get(&self.key.symbol)
     }
 
     pub fn selected_index(&self) -> usize {
+        if self.view == View::Markets {
+            return self
+                .sorted_market_symbols()
+                .iter()
+                .position(|s| s == &self.key.symbol)
+                .unwrap_or_default();
+        }
         self.symbols()
             .position(|s| s == &self.key.symbol)
             .unwrap_or_default()
@@ -205,6 +396,35 @@ impl App {
         }
     }
 
+    pub fn inspect_boot(&mut self) {
+        if !matches!(self.boot, Load::Loading) {
+            self.boot = Load::Loading;
+            self.request(Request::BootStatus);
+        }
+    }
+
+    fn subscribe_depth(&mut self) {
+        let symbol = self.key.symbol.clone();
+        if self.key.market == Market::Crypto || self.demo {
+            if self.depth.symbol != symbol || (!self.depth.connected && self.depth.bids.is_empty())
+            {
+                self.depth = DepthState {
+                    symbol: symbol.clone(),
+                    ..DepthState::default()
+                };
+                self.request(Request::Depth(symbol));
+            }
+        } else {
+            self.depth = DepthState {
+                symbol,
+                error: Some(
+                    "Direct Binance L2 orderbook is available for crypto pairs (press m)".into(),
+                ),
+                ..DepthState::default()
+            };
+        }
+    }
+
     fn switch_view(&mut self, view: View) {
         self.view = view;
         self.scroll = 0;
@@ -216,7 +436,9 @@ impl App {
                 }
             }
             View::Desk if !self.demo => self.sync_desk(false),
+            View::Depth => self.subscribe_depth(),
             View::Alpaca => self.inspect_account(),
+            View::Gpu => self.inspect_boot(),
             _ => {}
         }
     }
@@ -253,11 +475,15 @@ impl App {
             self.feed_error = None;
             self.request(Request::Feed(self.key.market));
         }
-        if self.view == View::Desk {
-            self.load_history(false);
-            if self.forecast_visible {
-                self.predict("");
+        match self.view {
+            View::Desk => {
+                self.load_history(false);
+                if self.forecast_visible {
+                    self.predict("");
+                }
             }
+            View::Depth => self.subscribe_depth(),
+            _ => {}
         }
         Ok(())
     }
@@ -275,10 +501,19 @@ impl App {
                 .min(len.saturating_sub(1));
             return Ok(());
         }
-        let n = self.symbols().count();
+        let symbols = if self.view == View::Markets {
+            self.sorted_market_symbols()
+        } else {
+            self.symbols().cloned().collect()
+        };
+        let n = symbols.len();
         if n > 0 {
-            let idx = (self.selected_index() as isize + delta).rem_euclid(n as isize) as usize;
-            let symbol = self.symbols().nth(idx).unwrap().clone();
+            let current = symbols
+                .iter()
+                .position(|s| s == &self.key.symbol)
+                .unwrap_or_default();
+            let idx = (current as isize + delta).rem_euclid(n as isize) as usize;
+            let symbol = symbols[idx].clone();
             self.select(ChartKey {
                 symbol,
                 ..self.key.clone()
@@ -287,17 +522,41 @@ impl App {
         Ok(())
     }
 
+    fn evaluate_alerts(&mut self) {
+        let Some(feed) = &self.feed else { return };
+        let mut fired = None;
+        for rule in &mut self.alerts {
+            if rule.triggered {
+                continue;
+            }
+            if let Some(q) = feed.coins.get(&rule.symbol)
+                && rule.evaluate(q.price, q.indicators.rsi_14)
+            {
+                rule.triggered = true;
+                fired = Some(format!("ALERT · {} (px {:.2})", rule.label(), q.price));
+            }
+        }
+        if let Some(msg) = fired {
+            self.notice = msg;
+            self.bell_pending = true;
+        }
+    }
+
     pub fn apply(&mut self, update: Update) {
         match update {
             Update::Feed(feed) if feed.market_type == self.key.market => {
                 let reconnect = self.feed_error.take().is_some();
                 self.last_snapshot = Some(Instant::now());
                 self.feed = Some(feed);
+                self.evaluate_alerts();
                 if !self.demo && self.view == View::Desk {
                     self.sync_desk(reconnect);
                 }
             }
             Update::Disconnected(reason) => self.feed_error = Some(reason),
+            Update::Depth(depth) if depth.symbol == self.key.symbol => {
+                self.depth = depth;
+            }
             Update::History(result) if self.loading_history => {
                 self.loading_history = false;
                 self.last_history = Instant::now();
@@ -328,6 +587,19 @@ impl App {
                 self.broker_at = Some(Instant::now());
                 self.broker.receive(result);
             }
+            Update::Boot(result) => {
+                self.boot_at = Some(Instant::now());
+                self.boot.receive(result);
+            }
+            Update::TradeResult(result) => match result {
+                Ok(msg) => {
+                    self.notice = msg;
+                    if !self.demo && self.view == View::Alpaca {
+                        self.inspect_account();
+                    }
+                }
+                Err(err) => self.notice = format!("Execution error · {err}"),
+            },
             _ => {}
         }
     }
@@ -492,6 +764,12 @@ impl App {
         }
         match self.view {
             View::Alpaca => self.inspect_account(),
+            View::Gpu => self.inspect_boot(),
+            View::Depth => {
+                self.depth.connected = false;
+                self.depth.bids.clear();
+                self.subscribe_depth();
+            }
             View::Desk if !self.loading_history => self.load_history(true),
             View::Markets if !self.demo => self.request(Request::Feed(self.key.market)),
             _ => {}
@@ -566,6 +844,97 @@ impl App {
         Ok(())
     }
 
+    fn alert_command(&mut self, args: &[&str]) -> Result<(), String> {
+        match args {
+            [] | ["list"] => {
+                self.overlay = Some(Overlay::Alerts);
+                Ok(())
+            }
+            ["clear"] => {
+                self.alerts.clear();
+                self.save_user_config();
+                self.notice = "Cleared all price & RSI alerts".into();
+                Ok(())
+            }
+            ["reset"] => {
+                for rule in &mut self.alerts {
+                    rule.triggered = false;
+                }
+                self.save_user_config();
+                self.notice = "Re-armed all alerts".into();
+                Ok(())
+            }
+            _ => {
+                // Supported shapes:
+                //   > 52000                  (current symbol price)
+                //   rsi < 30                 (current symbol RSI)
+                //   btc > 52000              (symbol price)
+                //   btc rsi < 30             (symbol RSI)
+                let (symbol, metric, op_str, val_str) = match args {
+                    [op @ (">" | "<"), val] => {
+                        (self.key.symbol.clone(), AlertMetric::Price, *op, *val)
+                    }
+                    ["rsi", op @ (">" | "<"), val] => {
+                        (self.key.symbol.clone(), AlertMetric::Rsi, *op, *val)
+                    }
+                    [sym, op @ (">" | "<"), val] => {
+                        (self.key.market.symbol(sym)?, AlertMetric::Price, *op, *val)
+                    }
+                    [sym, m @ ("price" | "px" | "rsi"), op @ (">" | "<"), val] => (
+                        self.key.market.symbol(sym)?,
+                        if *m == "rsi" {
+                            AlertMetric::Rsi
+                        } else {
+                            AlertMetric::Price
+                        },
+                        *op,
+                        *val,
+                    ),
+                    _ => {
+                        return Err(
+                            "Usage: alert [SYM] [rsi] >|< VALUE   (e.g. alert btc > 52000, alert rsi < 30)"
+                                .into(),
+                        );
+                    }
+                };
+                let threshold = val_str
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .ok_or_else(|| "Threshold must be a positive number".to_string())?;
+                if metric == AlertMetric::Rsi && threshold > 100.0 {
+                    return Err("RSI alert threshold must be between 1 and 100".into());
+                }
+                let op = if op_str == ">" {
+                    AlertOp::Above
+                } else {
+                    AlertOp::Below
+                };
+                let rule = AlertRule {
+                    symbol,
+                    metric,
+                    op,
+                    threshold,
+                    triggered: false,
+                };
+                self.notice = format!("Alert armed · {}", rule.label());
+                self.alerts.push(rule);
+                self.save_user_config();
+                Ok(())
+            }
+        }
+    }
+
+    fn queue_trade_confirmation(&mut self, action: TradeAction) -> Result<(), String> {
+        if !self.trade_enabled {
+            return Err(
+                "Read-only terminal · pass --trade to enable orders and kill switch".into(),
+            );
+        }
+        self.overlay = Some(Overlay::ConfirmTrade(action));
+        Ok(())
+    }
+
     pub fn execute(&mut self, input: &str) -> Result<(), String> {
         let input = input.to_ascii_lowercase();
         let words: Vec<_> = input.split_whitespace().collect();
@@ -574,8 +943,12 @@ impl App {
             ["quit" | "q"] => self.quit = true,
             ["desk"] => self.switch_view(View::Desk),
             ["markets"] => self.switch_view(View::Markets),
+            ["depth" | "book" | "l2"] => self.switch_view(View::Depth),
             ["alpaca"] => self.switch_view(View::Alpaca),
+            ["gpu" | "telemetry" | "boot"] => self.switch_view(View::Gpu),
             ["risk"] => self.overlay = Some(Overlay::Risk),
+            ["alerts"] => self.overlay = Some(Overlay::Alerts),
+            ["alert", args @ ..] => self.alert_command(args)?,
             ["ledger" | "positions" | "trades"] => {
                 self.switch_view(View::Desk);
                 self.overlay = Some(Overlay::Ledger);
@@ -584,11 +957,141 @@ impl App {
             ["refresh"] => self.refresh(),
             [mode @ ("line" | "candles")] => {
                 self.candles = *mode == "candles";
+                self.save_user_config();
                 self.switch_view(View::Desk);
             }
             ["ema"] | ["ema", "on" | "off"] => {
                 self.ema = words.get(1).map_or(!self.ema, |mode| *mode == "on");
+                self.save_user_config();
                 self.switch_view(View::Desk);
+            }
+            ["fib"] | ["fib", "on" | "off"] => {
+                self.fib = words.get(1).map_or(!self.fib, |mode| *mode == "on");
+                self.save_user_config();
+                self.notice = format!(
+                    "Auto-Fibonacci & Golden Pocket {}",
+                    if self.fib { "ON" } else { "OFF" }
+                );
+                self.switch_view(View::Desk);
+            }
+            ["vwap"] | ["vwap", "on" | "off"] => {
+                self.vwap = words.get(1).map_or(!self.vwap, |mode| *mode == "on");
+                self.save_user_config();
+                self.switch_view(View::Desk);
+            }
+            ["bb"] | ["bb", "on" | "off"] => {
+                self.bb = words.get(1).map_or(!self.bb, |mode| *mode == "on");
+                self.save_user_config();
+                self.switch_view(View::Desk);
+            }
+            ["vp"] | ["vp", "on" | "off"] => {
+                self.vp = words.get(1).map_or(!self.vp, |mode| *mode == "on");
+                self.save_user_config();
+                self.switch_view(View::Desk);
+            }
+            ["overlay", target] => {
+                match *target {
+                    "all" | "on" => {
+                        self.ema = true;
+                        self.fib = true;
+                        self.vwap = true;
+                        self.bb = true;
+                        self.vp = true;
+                        self.pos_lines = true;
+                    }
+                    "off" | "none" => {
+                        self.ema = false;
+                        self.fib = false;
+                        self.vwap = false;
+                        self.bb = false;
+                        self.vp = false;
+                        self.pos_lines = false;
+                    }
+                    "fib" => self.fib = !self.fib,
+                    "vwap" => self.vwap = !self.vwap,
+                    "bb" => self.bb = !self.bb,
+                    "vp" => self.vp = !self.vp,
+                    "ema" => self.ema = !self.ema,
+                    "pos" => self.pos_lines = !self.pos_lines,
+                    _ => return Err("Use overlay fib|vwap|bb|vp|ema|pos|all|off".into()),
+                }
+                self.save_user_config();
+                self.switch_view(View::Desk);
+            }
+            ["osc"] => {
+                self.oscillator = self.oscillator.next();
+                self.notice = format!("Oscillator · {}", self.oscillator.name());
+                self.switch_view(View::Desk);
+            }
+            ["osc", kind] => {
+                self.oscillator = match *kind {
+                    "vol" | "volume" => Oscillator::Volume,
+                    "rsi" => Oscillator::Rsi,
+                    "macd" => Oscillator::Macd,
+                    "sqz" | "squeeze" => Oscillator::Squeeze,
+                    _ => return Err("Use osc vol|rsi|macd|sqz".into()),
+                };
+                self.notice = format!("Oscillator · {}", self.oscillator.name());
+                self.switch_view(View::Desk);
+            }
+            ["grid"] | ["grid", "on" | "off"] => {
+                self.grid_mode = words.get(1).map_or(!self.grid_mode, |mode| *mode == "on");
+                if self.grid_mode {
+                    self.expanded = false;
+                }
+                self.switch_view(View::Desk);
+            }
+            ["theme"] => {
+                self.theme = self.theme.next();
+                self.save_user_config();
+                self.notice = format!("Theme · {}", self.theme.name().to_ascii_uppercase());
+            }
+            ["theme", name] => {
+                self.theme = match *name {
+                    "noir" | "black" => ThemeKind::Noir,
+                    "slate" | "dark" => ThemeKind::Slate,
+                    "amber" | "bloomberg" => ThemeKind::Amber,
+                    _ => return Err("Use theme noir|slate|amber".into()),
+                };
+                self.save_user_config();
+                self.notice = format!("Theme · {}", self.theme.name().to_ascii_uppercase());
+            }
+            ["sort"] => {
+                self.market_sort = self.market_sort.next();
+                self.notice = format!("Markets sort · {}", self.market_sort.label());
+                self.switch_view(View::Markets);
+            }
+            ["sort", by] => {
+                self.market_sort = match *by {
+                    "sym" | "symbol" => MarketSort::Symbol,
+                    "chg" | "change" => MarketSort::ChangeDesc,
+                    "px" | "price" => MarketSort::PriceDesc,
+                    "rsi" => MarketSort::RsiDesc,
+                    "sig" | "signal" => MarketSort::Signal,
+                    _ => return Err("Use sort sym|chg|price|rsi|sig".into()),
+                };
+                self.notice = format!("Markets sort · {}", self.market_sort.label());
+                self.switch_view(View::Markets);
+            }
+            ["exec", mode] => {
+                if !self.trade_enabled {
+                    return Err(
+                        "Read-only terminal · pass --trade to change execution target".into(),
+                    );
+                }
+                self.alpaca_paper = match *mode {
+                    "local" | "sim" => false,
+                    "alpaca" | "paper" => true,
+                    _ => return Err("Use exec local|alpaca".into()),
+                };
+                self.notice = format!(
+                    "Execution target · {}",
+                    if self.alpaca_paper {
+                        "Alpaca Paper"
+                    } else {
+                        "Local Sim"
+                    }
+                );
             }
             [market @ ("stocks" | "crypto"), args @ ..] if args.len() <= 1 => {
                 let market = if *market == "crypto" {
@@ -604,6 +1107,24 @@ impl App {
             }
             ["days", d] => self.set_period(self.active_interval(), Some(d))?,
             ["fc" | "forecast", args @ ..] => self.forecast_command(args)?,
+            ["portfolio", args @ ..] if args.len() <= 2 => {
+                let mut days = self.lab.chart.days;
+                let mut strategy = Strategy::PortfolioFactor;
+                for arg in args {
+                    if *arg == "ml" {
+                        strategy = Strategy::PortfolioMl;
+                    } else if *arg == "factor" {
+                        strategy = Strategy::PortfolioFactor;
+                    } else {
+                        days = View::Backtest.parse_days(arg)?;
+                    }
+                }
+                let chart = ChartKey {
+                    days,
+                    ..self.key.clone()
+                };
+                self.start_backtest(Backtest { chart, strategy })?;
+            }
             ["backtest"] => self.switch_view(View::Backtest),
             ["backtest", symbol, days, args @ ..] if args.len() <= 1 => {
                 let strategy = match args.first().copied() {
@@ -611,7 +1132,9 @@ impl App {
                     Some("adaptive") => Strategy::Adaptive,
                     Some("ml" | "ml_walkforward") => Strategy::WalkForward,
                     Some("carry" | "carry_trend") => Strategy::Carry,
-                    _ => return Err("Use adaptive, carry or ml".into()),
+                    Some("portfolio") => Strategy::PortfolioFactor,
+                    Some("portfolio_ml") => Strategy::PortfolioMl,
+                    _ => return Err("Use adaptive, carry, ml, portfolio or portfolio_ml".into()),
                 };
                 let chart = ChartKey {
                     symbol: self.key.market.symbol(symbol)?,
@@ -621,12 +1144,53 @@ impl App {
                 self.start_backtest(Backtest { chart, strategy })?;
             }
             [
-                "buy" | "sell" | "short" | "close" | "kill" | "flatten" | "order",
-                ..,
+                cmd @ ("buy" | "sell" | "short" | "close" | "kill" | "flatten" | "order"
+                | "reset-kill"),
+                rest @ ..,
             ] => {
-                return Err(
-                    "Read-only terminal · trading and kill-switch commands are disabled".into(),
-                );
+                if !self.trade_enabled {
+                    return Err(
+                        "Read-only terminal · trading and kill-switch commands are disabled".into(),
+                    );
+                }
+                let sym = if let Some(s) = rest.first() {
+                    self.key.market.symbol(s)?
+                } else {
+                    self.key.symbol.clone()
+                };
+                let action = match *cmd {
+                    "buy" => TradeAction::Open {
+                        market: self.key.market,
+                        symbol: sym,
+                        side: "LONG",
+                        alpaca_paper: self.alpaca_paper,
+                    },
+                    "sell" | "short" => TradeAction::Open {
+                        market: self.key.market,
+                        symbol: sym,
+                        side: "SHORT",
+                        alpaca_paper: self.alpaca_paper,
+                    },
+                    "close" | "flatten" => TradeAction::Close {
+                        market: self.key.market,
+                        symbol: sym,
+                        alpaca_paper: self.alpaca_paper,
+                    },
+                    "kill" => TradeAction::KillSwitch {
+                        market: self.key.market,
+                        trigger: true,
+                    },
+                    "reset-kill" => TradeAction::KillSwitch {
+                        market: self.key.market,
+                        trigger: false,
+                    },
+                    _ => {
+                        return Err(
+                            "Use buy [SYM], short [SYM], close [SYM], kill, or reset-kill".into(),
+                        );
+                    }
+                };
+                self.queue_trade_confirmation(action)?;
             }
             ["symbol", s] | [s] => {
                 let symbol = self.key.market.symbol(s)?;
@@ -645,6 +1209,106 @@ impl App {
             _ => return Err("Unknown command · press ? for examples".into()),
         }
         Ok(())
+    }
+
+    pub fn handle_mouse(&mut self, mouse: MouseEvent, area: Rect) {
+        if self.prompt.active || self.overlay.is_some() || area.width < 64 || area.height < 18 {
+            return;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollUp => match self.view {
+                View::Desk => self.zoom = (self.zoom + 1).min(3),
+                View::Markets | View::Alpaca | View::Depth => {
+                    let _ = self.move_selection(-1);
+                }
+                _ => {}
+            },
+            MouseEventKind::ScrollDown => match self.view {
+                View::Desk => self.zoom = (self.zoom - 1).max(-5),
+                View::Markets | View::Alpaca | View::Depth => {
+                    let _ = self.move_selection(1);
+                }
+                _ => {}
+            },
+            MouseEventKind::Down(MouseButton::Left) => {
+                let x = mouse.column;
+                let y = mouse.row;
+                // Row 0: Header tabs click detection (must match ui::header layout)
+                if y == area.y {
+                    let brand_w: u16 = if area.width < 92 { 4 } else { 14 };
+                    let mut cursor = area.x + brand_w;
+                    let names: [&str; 6] = if area.width < 78 {
+                        ["Dsk", "Mkt", "L2", "Lab", "Alp", "GPU"]
+                    } else {
+                        ["Desk", "Markets", "Depth", "Backtest", "Alpaca", "GPU"]
+                    };
+                    let bracketed = area.width >= 108;
+                    for (i, name) in names.iter().enumerate() {
+                        let w = if bracketed {
+                            (name.len() + 6) as u16
+                        } else {
+                            (name.len() + 4) as u16
+                        };
+                        if x >= cursor && x < cursor + w {
+                            self.switch_view(VIEWS[i]);
+                            return;
+                        }
+                        cursor += w;
+                    }
+                    return;
+                }
+                // Content area click handling
+                let content = Rect::new(
+                    area.x,
+                    area.y + 2,
+                    area.width,
+                    area.height.saturating_sub(4),
+                );
+                if y < content.y || y >= content.bottom() {
+                    return;
+                }
+                if self.view == View::Desk
+                    && !self.expanded
+                    && !self.grid_mode
+                    && content.width >= 76
+                {
+                    let side_w = (content.width / 5).clamp(18, 26);
+                    if x > content.x && x < content.x + side_w - 1 && y > content.y {
+                        let row = (y - content.y - 1) as usize;
+                        let rows = (content.height.saturating_sub(9)).max(3) as usize;
+                        if row < rows {
+                            let first = (self.selected_index() + 1).saturating_sub(rows);
+                            let clicked = self.symbols().nth(first + row).cloned();
+                            if let Some(sym) = clicked {
+                                let _ = self.select(ChartKey {
+                                    symbol: sym,
+                                    ..self.key.clone()
+                                });
+                            }
+                        }
+                    }
+                } else if self.view == View::Markets {
+                    let top_h = (content.height * 2 / 3).max(9);
+                    if y >= content.y + 2 && y < content.y + top_h - 1 {
+                        let row = (y - content.y - 2) as usize;
+                        let size = top_h.saturating_sub(3) as usize;
+                        let symbols = self.sorted_market_symbols();
+                        let first = (self.selected_index() + 1).saturating_sub(size);
+                        if let Some(sym) = symbols.get(first + row).cloned() {
+                            if sym == self.key.symbol {
+                                self.switch_view(View::Desk);
+                            } else {
+                                let _ = self.select(ChartKey {
+                                    symbol: sym,
+                                    ..self.key.clone()
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn handle(&mut self, key: KeyEvent) {
@@ -669,6 +1333,22 @@ impl App {
             return;
         }
         self.notice.clear();
+        if let Some(Overlay::ConfirmTrade(action)) = self.overlay.clone() {
+            match key.code {
+                KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                    self.overlay = None;
+                    self.notice = "Submitting execution request…".into();
+                    self.request(Request::Trade(action));
+                }
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                    self.overlay = None;
+                    self.notice = "Execution cancelled".into();
+                }
+                KeyCode::Char('q') => self.quit = true,
+                _ => {}
+            }
+            return;
+        }
         if self.overlay == Some(Overlay::Ledger) {
             let len = self
                 .feed
@@ -727,7 +1407,7 @@ impl App {
             && matches!(self.report, Load::Loading)
             && matches!(
                 key.code,
-                Up | Down | Char('j' | 'k' | 'm' | 't' | 'd' | 'a')
+                Up | Down | Char('j' | 'k' | 'm' | 't' | 'd' | 'a' | 'P')
             )
         {
             return Err("Backtest running · switch tabs to explore other symbols".into());
@@ -738,25 +1418,38 @@ impl App {
             Char('?') | F(12) => self.overlay = Some(Overlay::Help),
             Char('1') | F(1) => self.switch_view(View::Desk),
             Char('2') | F(2) => self.switch_view(View::Markets),
-            Char('3') | F(3) => self.switch_view(View::Backtest),
-            Char('4') | F(4) => self.switch_view(View::Alpaca),
+            Char('3') | F(3) => self.switch_view(View::Depth),
+            Char('4') | F(4) => self.switch_view(View::Backtest),
+            Char('5') | F(5) => self.switch_view(View::Alpaca),
+            Char('6') | F(6) => self.switch_view(View::Gpu),
             Tab | BackTab => {
                 let i = VIEWS.iter().position(|v| v == &self.view).unwrap();
-                let delta = if key.code == Tab { 1 } else { 3 };
+                let delta = if key.code == Tab { 1 } else { VIEWS.len() - 1 };
                 self.switch_view(VIEWS[(i + delta) % VIEWS.len()]);
             }
             Char('r') => self.refresh(),
+            Char('w') => {
+                self.theme = self.theme.next();
+                self.save_user_config();
+                self.notice = format!("Theme · {}", self.theme.name().to_ascii_uppercase());
+            }
+            Char('A') => self.overlay = Some(Overlay::Alerts),
             Enter if self.view == View::Markets => self.switch_view(View::Desk),
             Enter if self.view == View::Alpaca => self.inspect_account(),
+            Enter if self.view == View::Gpu => self.inspect_boot(),
             Up | Char('k') => self.move_selection(-1)?,
             Down | Char('j') => self.move_selection(1)?,
-            Char('m') if self.view != View::Alpaca => {
+            Char('m') if !matches!(self.view, View::Alpaca | View::Gpu) => {
                 let market = if self.key.market == Market::Crypto {
                     Market::Stocks
                 } else {
                     Market::Crypto
                 };
                 self.switch_market(market, None)?;
+            }
+            Char('o') if self.view == View::Markets => {
+                self.market_sort = self.market_sort.next();
+                self.notice = format!("Markets sort · {}", self.market_sort.label());
             }
             Char('t') if desk || lab => {
                 let i = INTERVALS
@@ -775,9 +1468,15 @@ impl App {
                     ..self.key.clone()
                 })?;
             }
-            Char('d' | 'a') if lab && !matches!(self.report, Load::Loading) => {
+            Char('d' | 'a' | 'P') if lab && !matches!(self.report, Load::Loading) => {
                 if key.code == Char('a') {
                     self.lab.strategy = self.lab.strategy.next(self.lab.chart.market);
+                } else if key.code == Char('P') {
+                    self.lab.strategy = match self.lab.strategy {
+                        Strategy::PortfolioFactor => Strategy::PortfolioMl,
+                        Strategy::PortfolioMl => Strategy::Adaptive,
+                        _ => Strategy::PortfolioFactor,
+                    };
                 } else {
                     self.lab.chart.days = [30, 90, 180, 365, 730, 1500]
                         .into_iter()
@@ -796,10 +1495,63 @@ impl App {
                     self.predict("");
                 }
             }
-            Char('c') if desk => self.candles = !self.candles,
-            Char('e') if desk => self.ema = !self.ema,
+            Char('c') if desk => {
+                self.candles = !self.candles;
+                self.save_user_config();
+            }
+            Char('e') if desk => {
+                self.ema = !self.ema;
+                self.save_user_config();
+            }
+            Char('i') if desk => {
+                self.fib = !self.fib;
+                self.save_user_config();
+                self.notice = format!(
+                    "Auto-Fibonacci & Golden Pocket {}",
+                    if self.fib { "ON" } else { "OFF" }
+                );
+            }
+            Char('v') if desk => {
+                // Cycle institutional overlays: Off -> VWAP -> VWAP+BB -> VWAP+BB+VP -> Off
+                match (self.vwap, self.bb, self.vp) {
+                    (false, false, false) => {
+                        self.vwap = true;
+                        self.notice = "Overlays · VWAP".into();
+                    }
+                    (true, false, false) => {
+                        self.bb = true;
+                        self.notice = "Overlays · VWAP + Bollinger".into();
+                    }
+                    (true, true, false) => {
+                        self.vp = true;
+                        self.notice = "Overlays · VWAP + Bollinger + Volume Profile".into();
+                    }
+                    _ => {
+                        self.vwap = false;
+                        self.bb = false;
+                        self.vp = false;
+                        self.notice = "Overlays · OFF".into();
+                    }
+                }
+                self.save_user_config();
+            }
+            Char('o') if desk => {
+                self.oscillator = self.oscillator.next();
+                self.notice = format!("Oscillator · {}", self.oscillator.name());
+            }
+            Char('g') if desk => {
+                self.grid_mode = !self.grid_mode;
+                if self.grid_mode {
+                    self.expanded = false;
+                }
+            }
             Char('p') if desk => self.overlay = Some(Overlay::Ledger),
-            Char('z') if desk => self.expanded = !self.expanded,
+            Char('z') if desk => {
+                self.expanded = !self.expanded;
+                if self.expanded {
+                    self.grid_mode = false;
+                }
+            }
             Char('+' | '=') if desk => self.zoom = (self.zoom + 1).min(3),
             Char('-') if desk => self.zoom = (self.zoom - 1).max(-5),
             Left | Right | PageUp | PageDown if desk => {
@@ -820,10 +1572,49 @@ impl App {
                 self.cursor = 0;
                 self.zoom = 0;
                 self.expanded = false;
+                self.grid_mode = false;
             }
             Esc => self.switch_view(View::Desk),
-            Char('b' | 's' | 'x' | 'K') => {
-                return Err("Read-only · orders and kill switch disabled".into());
+            Char('E') if self.trade_enabled => {
+                self.alpaca_paper = !self.alpaca_paper;
+                self.notice = format!(
+                    "Execution target · {}",
+                    if self.alpaca_paper {
+                        "Alpaca Paper"
+                    } else {
+                        "Local Sim"
+                    }
+                );
+            }
+            Char('b') => {
+                self.queue_trade_confirmation(TradeAction::Open {
+                    market: self.key.market,
+                    symbol: self.key.symbol.clone(),
+                    side: "LONG",
+                    alpaca_paper: self.alpaca_paper,
+                })?;
+            }
+            Char('s') => {
+                self.queue_trade_confirmation(TradeAction::Open {
+                    market: self.key.market,
+                    symbol: self.key.symbol.clone(),
+                    side: "SHORT",
+                    alpaca_paper: self.alpaca_paper,
+                })?;
+            }
+            Char('x') => {
+                self.queue_trade_confirmation(TradeAction::Close {
+                    market: self.key.market,
+                    symbol: self.key.symbol.clone(),
+                    alpaca_paper: self.alpaca_paper,
+                })?;
+            }
+            Char('K') => {
+                let halted = self.feed.as_ref().is_some_and(|f| f.kill_switch_active);
+                self.queue_trade_confirmation(TradeAction::KillSwitch {
+                    market: self.key.market,
+                    trigger: !halted,
+                })?;
             }
             _ => {}
         }

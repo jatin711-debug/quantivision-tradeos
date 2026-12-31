@@ -1,4 +1,4 @@
-//! The subset of the dashboard wire format used by the terminal.
+//! Core market, indicator, orderbook, portfolio, GPU telemetry, and alert types.
 use std::{collections::BTreeMap, fmt, str::FromStr};
 
 use clap::ValueEnum;
@@ -38,6 +38,24 @@ impl Market {
         match self {
             Self::Crypto => "BTCUSDT",
             Self::Stocks => "AAPL",
+        }
+    }
+
+    pub fn default_portfolio(self) -> Vec<String> {
+        match self {
+            Self::Crypto => [
+                "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "AVAXUSDT", "LINKUSDT",
+                "ADAUSDT",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            Self::Stocks => [
+                "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "AMD", "JPM", "V", "SPY", "QQQ",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
         }
     }
 
@@ -166,6 +184,274 @@ pub fn chart_emas(key: &ChartKey, bars: &[Candle]) -> impl Iterator<Item = EmaPo
     })
 }
 
+/// Causal Auto-Fibonacci retracement levels computed from the visible swing range.
+#[derive(Clone, Copy, Debug)]
+pub struct FibLevel {
+    pub ratio: f64,
+    pub label: &'static str,
+    pub price: f64,
+    pub is_golden: bool,
+}
+
+pub const FIB_RATIOS: [(f64, &str, bool); 8] = [
+    (0.0, "0.000", false),
+    (0.236, "0.236", false),
+    (0.382, "0.382", false),
+    (0.500, "0.500", false),
+    (0.618, "0.618", true),
+    (0.650, "0.650", true),
+    (0.786, "0.786", false),
+    (1.0, "1.000", false),
+];
+
+pub fn chart_fib_levels(bars: &[Candle]) -> Vec<FibLevel> {
+    if bars.len() < 4 {
+        return Vec::new();
+    }
+    let (mut hi_idx, mut hi_val) = (0usize, f64::NEG_INFINITY);
+    let (mut lo_idx, mut lo_val) = (0usize, f64::INFINITY);
+    for (i, b) in bars.iter().enumerate() {
+        if b.high > hi_val {
+            hi_val = b.high;
+            hi_idx = i;
+        }
+        if b.low < lo_val {
+            lo_val = b.low;
+            lo_idx = i;
+        }
+    }
+    let span = hi_val - lo_val;
+    if span <= 1e-9 {
+        return Vec::new();
+    }
+    // Uptrend swing (low precedes high): 0 = swing high, 1 = swing low (pullback levels).
+    // Downtrend swing (high precedes low): 0 = swing low, 1 = swing high (bounce levels).
+    let uptrend = lo_idx <= hi_idx;
+    FIB_RATIOS
+        .into_iter()
+        .map(|(ratio, label, is_golden)| {
+            let price = if uptrend {
+                hi_val - span * ratio
+            } else {
+                lo_val + span * ratio
+            };
+            FibLevel {
+                ratio,
+                label,
+                price,
+                is_golden,
+            }
+        })
+        .collect()
+}
+
+/// Cumulative session VWAP across the given bars.
+pub fn chart_vwap(bars: &[Candle]) -> Vec<f64> {
+    let mut pv = 0.0;
+    let mut vol = 0.0;
+    bars.iter()
+        .map(|b| {
+            let tp = (b.high + b.low + b.close) / 3.0;
+            let v = b.volume.max(1e-9);
+            pv += tp * v;
+            vol += v;
+            pv / vol
+        })
+        .collect()
+}
+
+/// Rolling Bollinger Bands (period 20, 2.0 sigma): returns (upper, mid, lower).
+pub fn chart_bollinger(bars: &[Candle], period: usize) -> Vec<Option<(f64, f64, f64)>> {
+    bars.iter()
+        .enumerate()
+        .map(|(i, _)| {
+            if i + 1 < period {
+                return None;
+            }
+            let slice = &bars[i + 1 - period..=i];
+            let mean = slice.iter().map(|b| b.close).sum::<f64>() / period as f64;
+            let var = slice.iter().map(|b| (b.close - mean).powi(2)).sum::<f64>() / period as f64;
+            let sd = var.sqrt();
+            Some((mean + 2.0 * sd, mean, mean - 2.0 * sd))
+        })
+        .collect()
+}
+
+/// Wilder-style RSI(14) series across bars.
+pub fn chart_rsi(bars: &[Candle], period: usize) -> Vec<Option<f64>> {
+    let mut out = Vec::with_capacity(bars.len());
+    let mut avg_gain = 0.0;
+    let mut avg_loss = 0.0;
+    for i in 0..bars.len() {
+        if i == 0 {
+            out.push(None);
+            continue;
+        }
+        let delta = bars[i].close - bars[i - 1].close;
+        let gain = delta.max(0.0);
+        let loss = (-delta).max(0.0);
+        if i < period {
+            avg_gain += gain;
+            avg_loss += loss;
+            out.push(None);
+        } else if i == period {
+            avg_gain = (avg_gain + gain) / period as f64;
+            avg_loss = (avg_loss + loss) / period as f64;
+            let rsi = if avg_loss <= 1e-12 {
+                100.0
+            } else {
+                100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
+            };
+            out.push(Some(rsi));
+        } else {
+            let p = period as f64;
+            avg_gain = (avg_gain * (p - 1.0) + gain) / p;
+            avg_loss = (avg_loss * (p - 1.0) + loss) / p;
+            let rsi = if avg_loss <= 1e-12 {
+                100.0
+            } else {
+                100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
+            };
+            out.push(Some(rsi));
+        }
+    }
+    out
+}
+
+/// MACD(12, 26, 9) histogram series.
+pub fn chart_macd_hist(bars: &[Candle]) -> Vec<Option<f64>> {
+    let mut ema12 = 0.0;
+    let mut ema26 = 0.0;
+    let mut sig = 0.0;
+    let mut out = Vec::with_capacity(bars.len());
+    for (i, b) in bars.iter().enumerate() {
+        if i == 0 {
+            ema12 = b.close;
+            ema26 = b.close;
+        } else {
+            ema12 += (2.0 / 13.0) * (b.close - ema12);
+            ema26 += (2.0 / 27.0) * (b.close - ema26);
+        }
+        let macd = ema12 - ema26;
+        if i < 26 {
+            sig = macd;
+            out.push(None);
+        } else {
+            sig += (2.0 / 10.0) * (macd - sig);
+            out.push(Some(macd - sig));
+        }
+    }
+    out
+}
+
+/// Squeeze Momentum proxy series (close - midline of 20-bar Donchian & SMA).
+pub fn chart_squeeze_series(bars: &[Candle]) -> Vec<Option<f64>> {
+    let period = 20usize;
+    bars.iter()
+        .enumerate()
+        .map(|(i, b)| {
+            if i + 1 < period {
+                return None;
+            }
+            let win = &bars[i + 1 - period..=i];
+            let hi = win.iter().map(|c| c.high).fold(f64::NEG_INFINITY, f64::max);
+            let lo = win.iter().map(|c| c.low).fold(f64::INFINITY, f64::min);
+            let sma = win.iter().map(|c| c.close).sum::<f64>() / period as f64;
+            let mid = 0.5 * (0.5 * (hi + lo) + sma);
+            let norm = (hi - lo).max(b.close * 1e-4);
+            Some((b.close - mid) / norm * 10.0)
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeKind {
+    #[default]
+    Noir,
+    Slate,
+    Amber,
+}
+
+impl ThemeKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Noir => "noir",
+            Self::Slate => "slate",
+            Self::Amber => "amber",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Noir => Self::Slate,
+            Self::Slate => Self::Amber,
+            Self::Amber => Self::Noir,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Oscillator {
+    #[default]
+    Volume,
+    Rsi,
+    Macd,
+    Squeeze,
+}
+
+impl Oscillator {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Volume => "VOL",
+            Self::Rsi => "RSI",
+            Self::Macd => "MACD",
+            Self::Squeeze => "SQZ",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Volume => Self::Rsi,
+            Self::Rsi => Self::Macd,
+            Self::Macd => Self::Squeeze,
+            Self::Squeeze => Self::Volume,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MarketSort {
+    #[default]
+    Symbol,
+    ChangeDesc,
+    PriceDesc,
+    RsiDesc,
+    Signal,
+}
+
+impl MarketSort {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Symbol => "SYM",
+            Self::ChangeDesc => "CHG%",
+            Self::PriceDesc => "PRICE",
+            Self::RsiDesc => "RSI",
+            Self::Signal => "SIG",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Symbol => Self::ChangeDesc,
+            Self::ChangeDesc => Self::PriceDesc,
+            Self::PriceDesc => Self::RsiDesc,
+            Self::RsiDesc => Self::Signal,
+            Self::Signal => Self::Symbol,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Indicators {
@@ -280,6 +566,14 @@ pub struct Forecast {
     pub q50: Vec<f64>,
     pub q90: Vec<f64>,
     pub text_steering_applied: bool,
+    #[serde(default)]
+    pub latency_ms: f64,
+    #[serde(default)]
+    pub expected_return_pct: f64,
+    #[serde(default)]
+    pub suggested_sl: f64,
+    #[serde(default)]
+    pub suggested_tp: f64,
 }
 
 impl Forecast {
@@ -307,6 +601,8 @@ pub enum Strategy {
     Adaptive,
     Carry,
     WalkForward,
+    PortfolioFactor,
+    PortfolioMl,
 }
 
 impl Strategy {
@@ -315,14 +611,22 @@ impl Strategy {
             Self::Adaptive => "adaptive",
             Self::Carry => "carry_trend",
             Self::WalkForward => "ml_walkforward",
+            Self::PortfolioFactor => "portfolio",
+            Self::PortfolioMl => "portfolio_ml",
         }
+    }
+
+    pub fn is_portfolio(self) -> bool {
+        matches!(self, Self::PortfolioFactor | Self::PortfolioMl)
     }
 
     pub fn next(self, market: Market) -> Self {
         match self {
             Self::Adaptive if market == Market::Crypto => Self::Carry,
             Self::Adaptive | Self::Carry => Self::WalkForward,
-            Self::WalkForward => Self::Adaptive,
+            Self::WalkForward => Self::PortfolioFactor,
+            Self::PortfolioFactor => Self::PortfolioMl,
+            Self::PortfolioMl => Self::Adaptive,
         }
     }
 }
@@ -340,6 +644,7 @@ impl Backtest {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct Report {
     pub symbol: String,
     pub timeframe: String,
@@ -357,9 +662,12 @@ pub struct Report {
     pub final_equity: Option<f64>,
     pub total_commissions: Option<f64>,
     pub oos_avg_auc: Option<f64>,
-    #[serde(default)]
+    pub oos_avg_rank_ic: Option<f64>,
+    pub maker_fills: Option<u64>,
+    pub taker_fills: Option<u64>,
+    pub symbols: Vec<String>,
+    pub pnl_by_symbol: BTreeMap<String, f64>,
     pub equity_curve: Vec<Equity>,
-    #[serde(default)]
     pub folds: Vec<Fold>,
 }
 
@@ -368,11 +676,14 @@ pub struct Equity {
     pub equity: f64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct Fold {
     pub oos_return_pct: f64,
     pub oos_sharpe: f64,
     pub oos_trades: u64,
+    pub val_rank_ic: Option<f64>,
+    pub val_auc: Option<f64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -414,4 +725,197 @@ pub struct OpenOrder {
     pub order_type: String,
     pub limit_price: Option<f64>,
     pub status: String,
+}
+
+/// Live L2 Orderbook & Trade Tape (streamed directly in Rust from Binance WS or demo)
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BookLevel {
+    pub price: f64,
+    pub qty: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct TapeTrade {
+    pub price: f64,
+    pub qty: f64,
+    pub buyer_is_maker: bool, // true -> market sell aggressor; false -> market buy aggressor
+    pub ts_ms: i64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DepthState {
+    pub symbol: String,
+    pub bids: Vec<BookLevel>,
+    pub asks: Vec<BookLevel>,
+    pub tape: Vec<TapeTrade>,
+    pub ofi: f64, // [-1.0, 1.0] top-5 bid/ask imbalance
+    pub connected: bool,
+    pub error: Option<String>,
+}
+
+impl DepthState {
+    pub fn best_bid(&self) -> f64 {
+        self.bids.first().map_or(0.0, |l| l.price)
+    }
+
+    pub fn best_ask(&self) -> f64 {
+        self.asks.first().map_or(0.0, |l| l.price)
+    }
+
+    pub fn spread_bps(&self) -> f64 {
+        let bid = self.best_bid();
+        let ask = self.best_ask();
+        if bid <= 0.0 || ask <= 0.0 {
+            return 0.0;
+        }
+        let mid = 0.5 * (bid + ask);
+        (ask - bid) / mid * 10_000.0
+    }
+
+    pub fn recompute_ofi(&mut self) {
+        let bid_vol: f64 = self.bids.iter().take(5).map(|l| l.qty).sum();
+        let ask_vol: f64 = self.asks.iter().take(5).map(|l| l.qty).sum();
+        let total = bid_vol + ask_vol;
+        self.ofi = if total > 1e-12 {
+            (bid_vol - ask_vol) / total
+        } else {
+            0.0
+        };
+    }
+}
+
+/// GPU & Boot Status Telemetry (`GET /api/boot/status`)
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct FeedBoot {
+    pub crypto_loaded: u32,
+    pub crypto_total: u32,
+    pub stocks_loaded: u32,
+    pub stocks_total: u32,
+    pub ready: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct GpuBoot {
+    pub stage: String,
+    pub progress: u32,
+    pub message: String,
+    pub chronos3_loaded: bool,
+    pub chronos3_id: String,
+    pub timesfm3_loaded: bool,
+    pub timesfm3_id: String,
+    pub vram_allocated_mb: f64,
+    pub vram_total_mb: f64,
+    pub error: String,
+    pub ready: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct HardwareInfo {
+    pub device: String,
+    pub gpu_name: String,
+    pub vram_gb: f64,
+    pub low_vram_mode: bool,
+    pub torch_installed: bool,
+    pub chronos_installed: bool,
+    pub timesfm_installed: bool,
+    pub recommended_chronos_size: String,
+    pub recommended_timesfm_version: String,
+    pub recommended_max_context: u32,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct BootStatus {
+    pub ready: bool,
+    pub overall_progress: u32,
+    pub feeds: FeedBoot,
+    pub gpu: GpuBoot,
+    pub hardware: HardwareInfo,
+}
+
+/// User-configured Price / RSI Alerts
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AlertMetric {
+    Price,
+    Rsi,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AlertOp {
+    Above,
+    Below,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AlertRule {
+    pub symbol: String,
+    pub metric: AlertMetric,
+    pub op: AlertOp,
+    pub threshold: f64,
+    pub triggered: bool,
+}
+
+impl AlertRule {
+    pub fn label(&self) -> String {
+        let m = match self.metric {
+            AlertMetric::Price => "PX",
+            AlertMetric::Rsi => "RSI",
+        };
+        let o = match self.op {
+            AlertOp::Above => ">",
+            AlertOp::Below => "<",
+        };
+        format!("{} {} {} {:.2}", self.symbol, m, o, self.threshold)
+    }
+
+    pub fn evaluate(&self, price: f64, rsi: f64) -> bool {
+        let val = match self.metric {
+            AlertMetric::Price => price,
+            AlertMetric::Rsi => rsi,
+        };
+        if val <= 0.0 {
+            return false;
+        }
+        match self.op {
+            AlertOp::Above => val >= self.threshold,
+            AlertOp::Below => val <= self.threshold,
+        }
+    }
+}
+
+/// Pending Trade / Risk Action requiring 2-step confirmation (opt-in `--trade` mode only)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TradeAction {
+    Open {
+        market: Market,
+        symbol: String,
+        side: &'static str,
+        alpaca_paper: bool,
+    },
+    Close {
+        market: Market,
+        symbol: String,
+        alpaca_paper: bool,
+    },
+    KillSwitch {
+        market: Market,
+        trigger: bool,
+    },
+}
+
+/// Persisted lightweight user preferences (stored as JSON, zero extra dependencies)
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserConfig {
+    pub theme: ThemeKind,
+    pub candles: bool,
+    pub ema: bool,
+    pub fib: bool,
+    pub vwap: bool,
+    pub bb: bool,
+    pub vp: bool,
+    pub alerts: Vec<AlertRule>,
 }

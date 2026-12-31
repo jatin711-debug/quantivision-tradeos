@@ -830,3 +830,217 @@ fn chart_emas_share_space_with_forecasts_and_short_history() {
     assert!(single.contains("EMA 9 —") && single.contains("EMA 21 —"));
     assert!(app.requests.is_empty());
 }
+
+#[test]
+fn auto_fib_vwap_bollinger_and_oscillators_render_cleanly() {
+    let mut app = example();
+    // Auto-Fib + Golden Pocket math check
+    let levels = chart_fib_levels(&app.bars);
+    assert_eq!(levels.len(), FIB_RATIOS.len());
+    assert!(levels.iter().filter(|l| l.is_golden).count() == 2);
+    // Toggle Auto-Fib, VWAP+BB+VP overlays, and cycle all oscillators
+    press(&mut app, KeyCode::Char('i'));
+    assert!(app.fib);
+    let with_fib = snapshot(&app, 132, 38).unwrap();
+    assert!(with_fib.contains("FIB GP") && with_fib.contains("0.618 GP"));
+
+    press(&mut app, KeyCode::Char('v'));
+    assert!(app.vwap);
+    press(&mut app, KeyCode::Char('v'));
+    assert!(app.bb);
+    press(&mut app, KeyCode::Char('v'));
+    assert!(app.vp);
+    let with_overlays = snapshot(&app, 132, 38).unwrap();
+    assert!(with_overlays.contains("VWAP") && with_overlays.contains("BB "));
+    assert!(with_overlays.contains("POC"));
+
+    for expected in ["RSI(14)", "MACD", "SQZ", "VOL"] {
+        press(&mut app, KeyCode::Char('o'));
+        let frame = snapshot(&app, 120, 32).unwrap();
+        assert!(frame.contains(expected), "missing {expected}\n{frame}");
+    }
+    assert!(app.requests.is_empty());
+}
+
+#[test]
+fn multi_chart_grid_and_themes_switch_cleanly() {
+    let mut app = example();
+    assert_eq!(app.theme, ThemeKind::Noir);
+    press(&mut app, KeyCode::Char('w'));
+    assert_eq!(app.theme, ThemeKind::Slate);
+    press(&mut app, KeyCode::Char('w'));
+    assert_eq!(app.theme, ThemeKind::Amber);
+    enter(&mut app, "theme noir");
+    assert_eq!(app.theme, ThemeKind::Noir);
+
+    press(&mut app, KeyCode::Char('g'));
+    assert!(app.grid_mode);
+    let grid = snapshot(&app, 132, 38).unwrap();
+    for token in ["BTCUSDT · MATRIX", "ETHUSDT · MATRIX", "SOLUSDT · MATRIX"] {
+        assert!(grid.contains(token), "missing {token}\n{grid}");
+    }
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.grid_mode);
+}
+
+#[test]
+fn depth_and_gpu_views_render_l2_orderbook_tape_and_vram() {
+    let mut app = example();
+    enter(&mut app, "depth");
+    assert_eq!(app.view, View::Depth);
+    let depth_frame = snapshot(&app, 132, 38).unwrap();
+    for token in ["ORDERBOOK L2", "LIVE TRADE TAPE", "OFI", "SPREAD", "MID"] {
+        assert!(
+            depth_frame.contains(token),
+            "missing {token}\n{depth_frame}"
+        );
+    }
+
+    enter(&mut app, "gpu");
+    assert_eq!(app.view, View::Gpu);
+    let gpu_frame = snapshot(&app, 132, 38).unwrap();
+    for token in [
+        "HARDWARE & VRAM",
+        "FOUNDATION MODELS",
+        "Chronos-3",
+        "TimesFM 3.0",
+        "RESIDENT ON GPU",
+        "2,197",
+    ] {
+        assert!(gpu_frame.contains(token), "missing {token}\n{gpu_frame}");
+    }
+}
+
+#[test]
+fn portfolio_backtest_renders_attribution_and_rank_ic() {
+    let mut app = example();
+    app.execute("portfolio 90d").unwrap();
+    assert_eq!(app.view, View::Backtest);
+    assert_eq!(app.lab.strategy, Strategy::PortfolioFactor);
+    let factor_frame = snapshot(&app, 132, 38).unwrap();
+    assert!(factor_frame.contains("PORTFOLIO") && factor_frame.contains("PNL ATTRIBUTION"));
+
+    app.execute("portfolio 90d ml").unwrap();
+    assert_eq!(app.lab.strategy, Strategy::PortfolioMl);
+    let ml_frame = snapshot(&app, 132, 38).unwrap();
+    assert!(ml_frame.contains("Rank IC") && ml_frame.contains("Maker / Taker"));
+    assert!(ml_frame.contains("PNL ATTRIBUTION"));
+}
+
+#[test]
+fn price_and_rsi_alerts_trigger_with_bell_and_overlay() {
+    let mut app = App::new(key(), View::Desk, false);
+    app.requests.clear();
+    app.execute("alert btc > 50000").unwrap();
+    app.execute("alert rsi < 40").unwrap();
+    assert_eq!(app.alerts.len(), 2);
+
+    let mut snap = Snapshot::default();
+    snap.coins.insert(
+        "BTCUSDT".into(),
+        Quote {
+            price: 51_250.0,
+            indicators: Indicators {
+                initialized: true,
+                rsi_14: 35.0,
+                ..Indicators::default()
+            },
+            ..Quote::default()
+        },
+    );
+    app.apply(Update::Feed(snap));
+    assert!(app.take_bell());
+    assert!(!app.take_bell());
+    assert!(app.alerts.iter().all(|a| a.triggered));
+    assert!(app.notice.contains("ALERT"));
+
+    press(&mut app, KeyCode::Char('A'));
+    let overlay = snapshot(&app, 100, 28).unwrap();
+    assert!(overlay.contains("PRICE & RSI ALERTS") && overlay.contains("TRIGGERED"));
+    press(&mut app, KeyCode::Esc);
+
+    app.execute("alert reset").unwrap();
+    assert!(app.alerts.iter().all(|a| !a.triggered));
+    app.execute("alert clear").unwrap();
+    assert!(app.alerts.is_empty());
+}
+
+#[test]
+fn opt_in_trade_mode_requires_two_step_confirmation() {
+    let mut app = App::new(key(), View::Desk, false).with_trade(true);
+    app.requests.clear();
+    // Pressing 'b' opens confirmation modal, never queues Request::Trade immediately.
+    press(&mut app, KeyCode::Char('b'));
+    assert!(matches!(
+        app.overlay,
+        Some(crate::app::Overlay::ConfirmTrade(TradeAction::Open {
+            side: "LONG",
+            ..
+        }))
+    ));
+    assert!(app.requests.is_empty());
+    let modal = snapshot(&app, 120, 32).unwrap();
+    assert!(modal.contains("CONFIRM EXECUTION") && modal.contains("SUBMIT LONG MARKET ORDER"));
+    assert!(modal.contains("ARMED·TRADE"));
+
+    // Cancelling with 'n' discards without sending any request.
+    press(&mut app, KeyCode::Char('n'));
+    assert!(app.overlay.is_none());
+    assert!(app.requests.is_empty());
+
+    // Confirming with 'y' queues Request::Trade.
+    app.execute("short eth").unwrap();
+    assert!(app.requests.is_empty());
+    press(&mut app, KeyCode::Char('y'));
+    assert!(matches!(
+        app.requests.as_slice(),
+        [Request::Trade(TradeAction::Open {
+            symbol,
+            side: "SHORT",
+            ..
+        })] if symbol == "ETHUSDT"
+    ));
+}
+
+#[test]
+fn markets_sorting_and_mouse_navigation_work() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::layout::Rect;
+
+    let mut app = example();
+    enter(&mut app, "markets");
+    assert_eq!(app.market_sort, MarketSort::Symbol);
+    press(&mut app, KeyCode::Char('o'));
+    assert_eq!(app.market_sort, MarketSort::ChangeDesc);
+    let ordered = app.sorted_market_symbols();
+    // In demo CRYPTO, ETH (+0.84%) > SOL (-0.72%) > BTC (-1.32%)
+    assert_eq!(ordered[0], "ETHUSDT");
+    let frame = snapshot(&app, 132, 38).unwrap();
+    assert!(frame.contains("MARKETS · SORT CHG%") && frame.contains("TREND"));
+
+    // Mouse click on header tab 3 (Depth) at width 132: brand=14, Desk=10, Markets=13 => Depth starts at 37
+    let area = Rect::new(0, 0, 132, 38);
+    app.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 39,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+    );
+    assert_eq!(app.view, View::Depth);
+
+    // Switch back to Desk and scroll wheel to zoom
+    app.execute("desk").unwrap();
+    app.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 50,
+            row: 15,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+    );
+    assert_eq!(app.zoom, 1);
+}

@@ -1,4 +1,6 @@
 //! Fixed, offline examples for trying the client without a database or broker.
+use std::collections::BTreeMap;
+
 use crate::{
     api::{Request, Update},
     model::*,
@@ -173,6 +175,12 @@ fn forecast(key: &ChartKey, note: &str) -> anyhow::Result<Forecast> {
             })
             .collect()
     };
+    let q10: Vec<f64> = band(-1.0);
+    let q50: Vec<f64> = band(0.0);
+    let q90: Vec<f64> = band(1.0);
+    let sl = q10.iter().copied().fold(f64::INFINITY, f64::min);
+    let tp = q90.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let exp_ret = (q50.last().copied().unwrap_or(px) - px) / px * 100.0;
     Ok(Forecast {
         symbol: key.symbol.clone(),
         timeframe: key.interval.to_string(),
@@ -180,51 +188,176 @@ fn forecast(key: &ChartKey, note: &str) -> anyhow::Result<Forecast> {
         is_fallback: false,
         fallback_reason: String::new(),
         timestamps: (1..=24).map(|i| end + i * key.interval.secs).collect(),
-        q10: band(-1.0),
-        q50: band(0.0),
-        q90: band(1.0),
+        q10,
+        q50,
+        q90,
         text_steering_applied: !note.is_empty(),
+        latency_ms: 42.0,
+        expected_return_pct: exp_ret,
+        suggested_sl: sl,
+        suggested_tp: tp,
     })
 }
 
 fn report(spec: Backtest) -> Report {
     let mut sample = Report {
-        symbol: spec.chart.symbol,
+        symbol: if spec.strategy.is_portfolio() {
+            format!("{} SYMS", spec.chart.market.default_portfolio().len())
+        } else {
+            spec.chart.symbol
+        },
         timeframe: spec.chart.interval.to_string(),
-        total_return_pct: 2.40,
-        sharpe_ratio: 1.12,
-        max_drawdown_pct: 3.24,
-        total_trades: 12,
-        win_rate_pct: 58.33,
+        total_return_pct: if spec.strategy.is_portfolio() {
+            14.82
+        } else {
+            2.40
+        },
+        sharpe_ratio: if spec.strategy.is_portfolio() {
+            1.64
+        } else {
+            1.12
+        },
+        max_drawdown_pct: if spec.strategy.is_portfolio() {
+            4.85
+        } else {
+            3.24
+        },
+        total_trades: if spec.strategy.is_portfolio() { 48 } else { 12 },
+        win_rate_pct: if spec.strategy.is_portfolio() {
+            60.42
+        } else {
+            58.33
+        },
+        maker_fills: Some(36),
+        taker_fills: Some(12),
         ..Report::default()
     };
-    if spec.strategy == Strategy::WalkForward {
-        sample.oos_avg_auc = Some(0.53);
+    if spec.strategy == Strategy::WalkForward || spec.strategy == Strategy::PortfolioMl {
+        sample.oos_avg_auc = (spec.strategy == Strategy::WalkForward).then_some(0.53);
+        sample.oos_avg_rank_ic = (spec.strategy == Strategy::PortfolioMl).then_some(0.084);
         sample.folds = [0.9, -0.6, 2.1]
             .map(|ret| Fold {
                 oos_return_pct: ret,
                 oos_sharpe: ret * 1.4,
                 oos_trades: 4,
+                val_rank_ic: Some(0.08 + ret * 0.01),
+                val_auc: Some(0.53),
             })
             .into();
     } else {
-        sample.final_equity = Some(102400.0);
+        sample.final_equity = Some(100_000.0 * (1.0 + sample.total_return_pct / 100.0));
         sample.total_commissions = Some(18.36);
         sample.equity_curve = (0..=100)
             .map(|i| {
                 let t = f64::from(i);
                 Equity {
-                    equity: 100000.0 + 24.0 * t + 840.0 * (t * std::f64::consts::PI / 10.0).sin(),
+                    equity: 100_000.0 + 24.0 * t + 840.0 * (t * std::f64::consts::PI / 10.0).sin(),
                 }
             })
             .collect();
     }
+    if spec.strategy.is_portfolio() {
+        sample.symbols = spec.chart.market.default_portfolio();
+        let mut attr = BTreeMap::new();
+        for (i, sym) in sample.symbols.iter().take(6).enumerate() {
+            let v = match i {
+                0 => 4820.0,
+                1 => 3610.0,
+                2 => 2940.0,
+                3 => 1450.0,
+                4 => -620.0,
+                _ => 1120.0,
+            };
+            attr.insert(sym.clone(), v);
+        }
+        sample.pnl_by_symbol = attr;
+    }
     sample
+}
+
+fn demo_depth(symbol: String) -> DepthState {
+    let base = CRYPTO
+        .iter()
+        .chain(STOCKS.iter())
+        .find(|s| s.0 == symbol)
+        .map_or(50221.57, |s| s.1);
+    let step = (base * 0.00012).max(0.01);
+    let bids: Vec<BookLevel> = (1..=15)
+        .map(|i| BookLevel {
+            price: base - step * i as f64,
+            qty: 0.45 + ((i * 7 % 11) as f64) * 0.28,
+        })
+        .collect();
+    let asks: Vec<BookLevel> = (1..=15)
+        .map(|i| BookLevel {
+            price: base + step * i as f64,
+            qty: 0.40 + ((i * 5 % 11) as f64) * 0.24,
+        })
+        .collect();
+    let tape: Vec<TapeTrade> = (0..18)
+        .map(|i| TapeTrade {
+            price: base + if i % 2 == 0 { step } else { -step } * 0.5,
+            qty: 0.12 + ((i * 13 % 17) as f64) * 0.15,
+            buyer_is_maker: i % 3 == 0,
+            ts_ms: (AS_OF - i * 3) * 1000,
+        })
+        .collect();
+    let mut state = DepthState {
+        symbol,
+        bids,
+        asks,
+        tape,
+        ofi: 0.0,
+        connected: true,
+        error: None,
+    };
+    state.recompute_ofi();
+    state
+}
+
+fn demo_boot() -> BootStatus {
+    BootStatus {
+        ready: true,
+        overall_progress: 100,
+        feeds: FeedBoot {
+            crypto_loaded: 3,
+            crypto_total: 3,
+            stocks_loaded: 5,
+            stocks_total: 5,
+            ready: true,
+        },
+        gpu: GpuBoot {
+            stage: "ready".into(),
+            progress: 100,
+            message: "DEMO GPU telemetry · Chronos-3 Base + TimesFM 3.0 resident".into(),
+            chronos3_loaded: true,
+            chronos3_id: "amazon/chronos-3-base".into(),
+            timesfm3_loaded: true,
+            timesfm3_id: "google/timesfm-3.0-pytorch".into(),
+            vram_allocated_mb: 2197.4,
+            vram_total_mb: 4095.5,
+            error: String::new(),
+            ready: true,
+        },
+        hardware: HardwareInfo {
+            device: "cuda".into(),
+            gpu_name: "NVIDIA GeForce RTX 3050 Laptop GPU".into(),
+            vram_gb: 4.0,
+            low_vram_mode: false,
+            torch_installed: true,
+            chronos_installed: true,
+            timesfm_installed: true,
+            recommended_chronos_size: "base".into(),
+            recommended_timesfm_version: "3.0".into(),
+            recommended_max_context: 512,
+        },
+    }
 }
 
 pub fn answer(request: Request) -> Update {
     match request {
         Request::Feed(market) => Update::Feed(snapshot(market)),
+        Request::Depth(symbol) => Update::Depth(demo_depth(symbol)),
         Request::History(key, _) => Update::History(history(&key)),
         Request::Forecast(key, _, note) => Update::Forecast(forecast(&key, &note)),
         Request::Backtest(spec) => Update::Backtest(Ok(report(spec))),
@@ -232,5 +365,9 @@ pub fn answer(request: Request) -> Update {
             reason: "Offline demo. Start without --demo to inspect the configured account.".into(),
             ..Broker::default()
         })),
+        Request::BootStatus => Update::Boot(Ok(demo_boot())),
+        Request::Trade(action) => {
+            Update::TradeResult(Ok(format!("DEMO simulated execution: {action:?}")))
+        }
     }
 }
