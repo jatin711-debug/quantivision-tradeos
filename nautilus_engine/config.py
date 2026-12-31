@@ -128,8 +128,20 @@ class EngineSettings:
     binance_testnet: bool = field(
         default_factory=lambda: os.getenv("BINANCE_TESTNET", "true").lower() == "true"
     )
-    alpaca_api_key: str = field(default_factory=lambda: os.getenv("ALPACA_API_KEY", ""))
-    alpaca_api_secret: str = field(default_factory=lambda: os.getenv("ALPACA_API_SECRET", ""))
+    alpaca_api_key: str = field(
+        default_factory=lambda: (
+            os.getenv("ALPACA_RAW_KEY")
+            or os.getenv("ALPACA_PAPER_KEY_ID")
+            or os.getenv("ALPACA_API_KEY", "")
+        )
+    )
+    alpaca_api_secret: str = field(
+        default_factory=lambda: (
+            os.getenv("ALPACA_RAW_SECRET")
+            or os.getenv("ALPACA_PAPER_SECRET_KEY")
+            or os.getenv("ALPACA_API_SECRET", "")
+        )
+    )
     alpaca_paper: bool = field(
         default_factory=lambda: os.getenv("ALPACA_PAPER", "true").lower() == "true"
     )

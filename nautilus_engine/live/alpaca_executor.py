@@ -138,18 +138,61 @@ class AlpacaBrokerClient:
                 out[sym.upper()] = {"bid": bp, "ask": ap, "mid": 0.5 * (bp + ap)}
         return out
 
+    def get_latest_crypto_quotes(self, symbols: List[str]) -> Dict[str, Dict[str, float]]:
+        """Fetch live 24/7 crypto bid/ask quotes from Alpaca Crypto Data API (e.g., 'BTC/USD')."""
+        if not self.is_configured or not symbols:
+            return {}
+        norm_syms = [s.upper() if "/" in s else f"{s.upper()[:-3]}/USD" if s.upper().endswith("USD") else s.upper() for s in symbols]
+        resp = requests.get(
+            f"{self.data_url}/v1beta3/crypto/us/latest/quotes",
+            headers=self._headers(),
+            params={"symbols": ",".join(norm_syms)},
+            timeout=self.timeout,
+        )
+        if not resp.ok:
+            return {}
+        quotes = resp.json().get("quotes") or {}
+        out: Dict[str, Dict[str, float]] = {}
+        for sym, q in quotes.items():
+            bp, ap = float(q.get("bp", 0.0)), float(q.get("ap", 0.0))
+            if bp > 0 and ap > 0:
+                out[sym.upper()] = {"bid": bp, "ask": ap, "mid": 0.5 * (bp + ap)}
+        return out
+
+    def list_orders(self, status: str = "open") -> List[Dict[str, Any]]:
+        if not self.is_configured:
+            return []
+        resp = requests.get(
+            f"{self.trading_url}/v2/orders",
+            headers=self._headers(),
+            params={"status": status},
+            timeout=self.timeout,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def get_order(self, order_id: str) -> Dict[str, Any]:
+        resp = requests.get(
+            f"{self.trading_url}/v2/orders/{order_id}",
+            headers=self._headers(),
+            timeout=self.timeout,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
     def submit_order(
         self,
         symbol: str,
         side: str,
-        qty: int,
+        qty: float,
         order_type: str = "limit",
         limit_price: Optional[float] = None,
         time_in_force: str = "day",
     ) -> Dict[str, Any]:
+        qty_str = str(int(qty)) if float(qty).is_integer() else f"{float(qty):.8f}".rstrip("0").rstrip(".")
         payload: Dict[str, Any] = {
             "symbol": symbol.upper(),
-            "qty": str(int(qty)),
+            "qty": qty_str,
             "side": side.lower(),
             "type": order_type.lower(),
             "time_in_force": time_in_force.lower(),
@@ -162,6 +205,19 @@ class AlpacaBrokerClient:
             f"{self.trading_url}/v2/orders",
             headers=self._headers(),
             json=payload,
+            timeout=self.timeout,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def close_position(self, symbol: str) -> Dict[str, Any]:
+        """Immediately liquidate a single open position (and cancel its open orders)."""
+        if not self.is_configured:
+            return {"ok": False, "reason": "Alpaca credentials not configured"}
+        clean_sym = symbol.upper().replace("/", "")
+        resp = requests.delete(
+            f"{self.trading_url}/v2/positions/{clean_sym}",
+            headers=self._headers(),
             timeout=self.timeout,
         )
         resp.raise_for_status()
@@ -287,15 +343,18 @@ class AlpacaLiveExecutor:
             abs_qty = abs(delta_qty)
             est_notional = abs_qty * px
 
-            # Maker-first passive limit price anchored at live bid/ask touch
+            # Maker-first passive limit price with institutional spread collar
+            # (never anchor to wide >50bps pre-market/illiquid IEX quotes)
             order_type = "limit" if use_limit_orders else "market"
             limit_px: Optional[float] = None
             if order_type == "limit":
                 q = live_quotes.get(sym)
-                if q:
+                ref_close = latest_prices.get(sym, px)
+                if q and q["mid"] > 0 and ((q["ask"] - q["bid"]) / q["mid"]) <= 0.005:
                     limit_px = round(q["bid"] if side == "buy" else q["ask"], 2)
                 else:
-                    limit_px = round(px * (0.9998 if side == "buy" else 1.0002), 2)
+                    # Tight passive limit anchored around last regular-session close
+                    limit_px = round(ref_close * (0.9995 if side == "buy" else 1.0005), 2)
 
             if live_mode:
                 try:
