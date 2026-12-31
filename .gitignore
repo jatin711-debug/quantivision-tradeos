@@ -4,3 +4,8 @@ models/saved
 catboost_info/
 node_modules
 *.db
+.env
+data_catalog/
+*.parquet
+.pytest_cache/
+validation_results.csv

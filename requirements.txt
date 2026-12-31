@@ -1,67 +1,50 @@
 # =============================================================================
-# INSTITUTIONAL-GRADE TRADING ENGINE - DEPENDENCIES
+# INSTITUTIONAL HYBRID TRADING ENGINE (NAUTILUSTRADER + PYTHON ML)
 # =============================================================================
 
-# Core Scientific Computing
-numpy>=1.24.0
-pandas>=2.0.0
-scipy>=1.10.0
-numba>=0.57.0
+# Core Rust/Python Trading Engine
+nautilus_trader>=1.230.0
 
-# Technical Analysis
-TA-Lib>=0.4.28
+# Core Scientific Computing & Storage
+numpy>=1.26.4
+pandas>=2.3.3
+scipy>=1.14.0
+pyarrow>=20.0.0
+duckdb>=1.2.0
 
-# Machine Learning - Classical
-scikit-learn>=1.3.0
-xgboost>=2.0.0
-lightgbm>=4.0.0
-catboost>=1.2.0
+# Machine Learning & Quant Research
+scikit-learn>=1.5.0
+xgboost>=2.1.0
+lightgbm>=4.5.0
+
+# Technical Analysis (Optional C library for legacy modules)
+# TA-Lib>=0.4.28
 
 # Deep Learning (Optional - for DeepLOB)
-torch>=2.0.0
-torchvision>=0.15.0
+# torch>=2.2.0
 
-# Transformers for NLP
-transformers>=4.30.0
+# Data Sources & Networking
+aiohttp>=3.10.0
+websockets>=13.0
+requests>=2.32.0
+yfinance>=0.2.50
 
-# Statistical Analysis (for HFT strategies)
-statsmodels>=0.14.0
-arch>=6.0.0  # GARCH models
+# Dashboard Backend (FastAPI + WebSocket)
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+pydantic>=2.9.0
+pydantic-settings>=2.6.0
+httpx>=0.27.0
 
-# Backtesting & Portfolio
-vectorbt>=0.26.0
+# Visualization & Utilities
+plotly>=5.24.0
+python-dotenv>=1.0.1
+pyyaml>=6.0.2
+joblib>=1.4.0
+tqdm>=4.66.0
+python-dateutil>=2.9.0
+pytz>=2024.2
 
-# Data Sources
-yfinance>=0.2.28
-alpha-vantage>=2.3.1
-requests>=2.31.0
-aiohttp>=3.8.0
-
-# Alternative Data Sources
-praw>=7.7.0  # Reddit API
-
-# Sentiment Analysis / NLP
-nltk>=3.8.0
-textblob>=0.17.0
-vaderSentiment>=3.3.2
-newspaper3k>=0.2.8
-beautifulsoup4>=4.12.0
-feedparser>=6.0.0
-gnews>=0.3.0
-
-# Visualization
-plotly>=5.15.0
-matplotlib>=3.7.0
-seaborn>=0.12.0
-anywidget>=0.9.0
-
-# Utilities
-python-dotenv>=1.0.0
-pyyaml>=6.0.0
-joblib>=1.3.0
-tqdm>=4.65.0
-loguru>=0.7.0
-
-# Date/Time
-python-dateutil>=2.8.0
-pytz>=2023.3
+# Testing
+pytest>=8.3.0
+pytest-asyncio>=0.24.0

@@ -1,4 +1,37 @@
-# Sophisticated ML Trading Engine
+# Institutional Hybrid Trading Engine (NautilusTrader + Python ML)
+
+A **production-grade hybrid trading engine** built on **[NautilusTrader](https://nautilustrader.io/)** (Rust-native event-driven core) with a **leak-free Python ML alpha pipeline**, **30+ free unlimited $O(1)$ compiled streaming indicators**, **multi-asset support (Crypto + US Equities)**, and a **unified real-time web terminal + Backtest Lab**.
+
+## 🚀 NautilusTrader Hybrid Engine Quick Start (Recommended)
+
+```bash
+# Install dependencies (includes nautilus_trader, LightGBM, XGBoost, FastAPI, DuckDB, PyArrow)
+pip install -r requirements.txt
+cp .env.example .env
+
+# 1. Multi-Asset US Equities Portfolio (Factor or Purged Cross-Sectional ML Walk-Forward)
+python3 nautilus_cli.py portfolio --asset equities --symbols AAPL MSFT NVDA AMZN GOOGL META AMD JPM V SPY QQQ --timeframe 1d --long-only --rebalance-bars 21 --use-ml
+
+# 2. Multi-Asset Crypto Maker-First Portfolio (8 pairs, Purged ML + Post-Only Limit Orders)
+python3 nautilus_cli.py portfolio --asset crypto --symbols BTCUSDT ETHUSDT SOLUSDT BNBUSDT XRPUSDT AVAXUSDT LINKUSDT ADAUSDT --timeframe 1d --rebalance-bars 7 --maker --use-ml
+
+# 3. Live Paper / Testnet Portfolio Rebalance (default: dry-run preview; pass --execute with .env keys)
+python3 nautilus_cli.py live-alpaca --symbols AAPL MSFT NVDA AMZN GOOGL META AMD JPM V SPY QQQ
+python3 nautilus_cli.py live-binance-portfolio --symbols BTCUSDT ETHUSDT SOLUSDT BNBUSDT XRPUSDT AVAXUSDT LINKUSDT ADAUSDT
+
+# 4. Launch Unified Institutional Dashboard Backend (Crypto + US Stocks + Backtest/Portfolio Lab + Live Brokers)
+python3 dashboard/nautilus_server.py
+
+# 5. Launch React + TradingView Lightweight Charts Frontend
+cd dashboard/frontend && npm install && npm run dev
+
+# 6. Run full institutional test suite
+python3 -m pytest -v tests/test_nautilus_engine.py
+```
+
+---
+
+## Legacy ML Trading Engine Notes
 
 A **professional-grade, institutional-quality** ML-powered trading engine that generates **buy/sell/hold signals** with **long/short position support** and comprehensive **backtesting capabilities**.
 

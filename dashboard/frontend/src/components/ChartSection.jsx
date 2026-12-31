@@ -9,7 +9,7 @@
  * - Volume histogram
  */
 
-import { useEffect, useRef, useMemo, useCallback } from 'react';
+import { useEffect, useRef, useMemo, useState } from 'react';
 import { useSelector, useDispatch } from 'react-redux';
 import { createChart, ColorType, CrosshairMode, CandlestickSeries, HistogramSeries, LineSeries } from 'lightweight-charts';
 import { Card, Badge } from './ui';
@@ -23,6 +23,41 @@ import {
     setChartType,
     setSelectedIndicator,
 } from '../store/uiSlice';
+
+// Free unlimited NautilusTrader compiled O(1) overlay catalog (multi-select!)
+const UNLIMITED_OVERLAYS = [
+    { id: 'ema_fast', label: 'EMA 9', keys: [['ema_fast', '#22d3ee', 1, 0]] },
+    { id: 'ema_slow', label: 'EMA 21', keys: [['ema_slow', '#f59e0b', 1, 0]] },
+    { id: 'ema_50', label: 'EMA 50', keys: [['ema_50', '#a855f7', 2, 0]] },
+    { id: 'ema_200', label: 'EMA 200', keys: [['ema_200', '#ef4444', 2, 0]] },
+    { id: 'vwap', label: 'VWAP', keys: [['vwap', '#ec4899', 2, 2]] },
+    { id: 'hma_20', label: 'HMA 20', keys: [['hma_20', '#10b981', 1, 0]] },
+    {
+        id: 'bb',
+        label: 'Bollinger',
+        keys: [
+            ['bb_upper', '#60a5fa', 1, 2],
+            ['bb_middle', '#94a3b8', 1, 0],
+            ['bb_lower', '#60a5fa', 1, 2],
+        ],
+    },
+    {
+        id: 'kc',
+        label: 'Keltner',
+        keys: [
+            ['kc_upper', '#fbbf24', 1, 2],
+            ['kc_lower', '#fbbf24', 1, 2],
+        ],
+    },
+    {
+        id: 'dc',
+        label: 'Donchian',
+        keys: [
+            ['dc_upper', '#34d399', 1, 2],
+            ['dc_lower', '#34d399', 1, 2],
+        ],
+    },
+];
 
 // Aggregate 1s candles into higher timeframes
 const aggregateCandles = (candles, targetTimeframe) => {
@@ -124,6 +159,13 @@ export const ChartSection = ({ sendMessage }) => {
     const viewTimeframe = useSelector(selectViewTimeframe);
     const chartType = useSelector(selectChartType);
     const selectedIndicator = useSelector(selectSelectedIndicator);
+    const [activeOverlays, setActiveOverlays] = useState(['ema_fast', 'ema_slow', 'vwap']);
+
+    const toggleOverlay = (id) => {
+        setActiveOverlays((prev) =>
+            prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+        );
+    };
 
     // Aggregate candles based on selected timeframe
     const chartCandles = useMemo(() => {
@@ -316,12 +358,11 @@ export const ChartSection = ({ sendMessage }) => {
         }
     }, [chartType, chartCandles]); // Re-run when data or type changes
 
-    // Update indicator overlays
+    // Update unlimited multi-select indicator overlays + optional oscillator
     useEffect(() => {
         if (!chartRef.current) return;
 
         const chart = chartRef.current;
-        const indicators = activeCoinData.indicators || {};
 
         // Remove existing indicator series
         Object.values(indicatorSeriesRef.current).forEach((series) => {
@@ -333,64 +374,43 @@ export const ChartSection = ({ sendMessage }) => {
         });
         indicatorSeriesRef.current = {};
 
-        if (selectedIndicator === 'none' || chartCandles.length === 0) return;
+        if (chartCandles.length === 0) return;
 
-        const baseDate = new Date();
-        baseDate.setHours(0, 0, 0, 0);
+        const now = Math.floor(Date.now() / 1000);
+        const intervalMap = { '1s': 1, '5s': 5, '15s': 15, '1m': 60, '5m': 300, '15m': 900 };
+        const interval = intervalMap[viewTimeframe] || 1;
+        const startTime = now - (chartCandles.length * interval);
 
-        // Create indicator data (use correct historical value)
         const createLineData = (key) => {
-            return chartCandles.map((c, i) => ({
-                time: timeToTimestamp(c.time, baseDate) + i,
-                value: c[key] || NaN,
-            })).filter(d => !isNaN(d.value));
+            return chartCandles
+                .map((c, i) => ({
+                    time: startTime + (i * interval),
+                    value: Number(c?.[key]),
+                }))
+                .filter((d) => Number.isFinite(d.value) && d.value !== 0);
         };
 
-        if (selectedIndicator === 'bb') {
-            const bbUpper = chart.addSeries(LineSeries, {
-                color: '#10b981',
-                lineWidth: 1,
-                lineStyle: 2,
-                priceLineVisible: false,
-                lastValueVisible: false,
+        const nextSeries = {};
+
+        // 1. Render all toggled unlimited price overlays simultaneously
+        UNLIMITED_OVERLAYS.forEach((overlay) => {
+            if (!activeOverlays.includes(overlay.id)) return;
+            overlay.keys.forEach(([key, color, lineWidth, lineStyle]) => {
+                const lineData = createLineData(key);
+                if (lineData.length === 0) return;
+                const s = chart.addSeries(LineSeries, {
+                    color,
+                    lineWidth,
+                    lineStyle,
+                    priceLineVisible: false,
+                    lastValueVisible: false,
+                });
+                s.setData(lineData);
+                nextSeries[`${overlay.id}_${key}`] = s;
             });
-            const bbMiddle = chart.addSeries(LineSeries, {
-                color: '#6b7280',
-                lineWidth: 1,
-                priceLineVisible: false,
-            });
-            const bbLower = chart.addSeries(LineSeries, {
-                color: '#ef4444',
-                lineWidth: 1,
-                lineStyle: 2,
-                priceLineVisible: false,
-            });
+        });
 
-            bbUpper.setData(createLineData('bb_upper'));
-            bbMiddle.setData(createLineData('bb_middle'));
-            bbLower.setData(createLineData('bb_lower'));
-
-            indicatorSeriesRef.current = { bbUpper, bbMiddle, bbLower };
-        }
-
-        if (selectedIndicator === 'ema') {
-            const emaFast = chart.addSeries(LineSeries, {
-                color: '#3b82f6',
-                lineWidth: 2,
-                priceLineVisible: false,
-            });
-            const emaSlow = chart.addSeries(LineSeries, {
-                color: '#8b5cf6',
-                lineWidth: 2,
-                priceLineVisible: false,
-            });
-
-            emaFast.setData(createLineData('ema_fast'));
-            emaSlow.setData(createLineData('ema_slow'));
-
-            indicatorSeriesRef.current = { emaFast, emaSlow };
-        }
-
+        // 2. Optional lower-pane oscillator (RSI / MACD)
         if (selectedIndicator === 'rsi') {
             const rsiSeries = chart.addSeries(LineSeries, {
                 color: '#f472b6',
@@ -399,26 +419,13 @@ export const ChartSection = ({ sendMessage }) => {
                 priceLineVisible: false,
                 title: 'RSI',
             });
-
-            // Place RSI at the bottom (overlaying volume)
             chart.priceScale('rsi').applyOptions({
-                scaleMargins: {
-                    top: 0.75,
-                    bottom: 0,
-                },
+                scaleMargins: { top: 0.75, bottom: 0 },
                 visible: true,
             });
-
-            // Add 70/30 lines reference?
-            // Lightweight charts doesn't have horizontal lines except usually price lines.
-            // We can add a baseline series or just trust the user knows.
-
             rsiSeries.setData(createLineData('rsi'));
-            indicatorSeriesRef.current = { rsiSeries };
-        }
-
-        if (selectedIndicator === 'macd') {
-            // MACD Line
+            nextSeries.rsiSeries = rsiSeries;
+        } else if (selectedIndicator === 'macd') {
             const macdSeries = chart.addSeries(LineSeries, {
                 color: '#3b82f6',
                 lineWidth: 2,
@@ -426,8 +433,6 @@ export const ChartSection = ({ sendMessage }) => {
                 priceLineVisible: false,
                 title: 'MACD',
             });
-
-            // Signal Line
             const macdSignalSeries = chart.addSeries(LineSeries, {
                 color: '#f97316',
                 lineWidth: 2,
@@ -435,23 +440,18 @@ export const ChartSection = ({ sendMessage }) => {
                 priceLineVisible: false,
                 title: 'Signal',
             });
-
-            // Histogram? (HistogramSeries)
-
             chart.priceScale('macd').applyOptions({
-                scaleMargins: {
-                    top: 0.75,
-                    bottom: 0,
-                },
+                scaleMargins: { top: 0.75, bottom: 0 },
                 visible: true,
             });
-
             macdSeries.setData(createLineData('macd'));
             macdSignalSeries.setData(createLineData('macd_signal'));
-
-            indicatorSeriesRef.current = { macdSeries, macdSignalSeries };
+            nextSeries.macdSeries = macdSeries;
+            nextSeries.macdSignalSeries = macdSignalSeries;
         }
-    }, [selectedIndicator, activeCoinData.indicators, chartCandles]);
+
+        indicatorSeriesRef.current = nextSeries;
+    }, [selectedIndicator, activeOverlays, chartCandles, viewTimeframe]);
 
     // Update position lines
     useEffect(() => {
@@ -610,6 +610,34 @@ export const ChartSection = ({ sendMessage }) => {
                     )}
                 </div>
             )}
+
+            {/* Unlimited Free Nautilus Indicator Overlay Bar */}
+            <div className="flex items-center gap-1.5 flex-wrap mb-2">
+                <span className="text-[10px] uppercase tracking-wider text-slate-500 mr-1">
+                    Overlays:
+                </span>
+                {UNLIMITED_OVERLAYS.map((ov) => {
+                    const active = activeOverlays.includes(ov.id);
+                    const dotColor = ov.keys[0][1];
+                    return (
+                        <button
+                            key={ov.id}
+                            onClick={() => toggleOverlay(ov.id)}
+                            className={`px-2 py-0.5 rounded text-[11px] font-medium border transition flex items-center gap-1 ${
+                                active
+                                    ? 'bg-slate-800 border-cyan-500/60 text-white'
+                                    : 'bg-transparent border-slate-800 text-slate-400 hover:text-slate-200'
+                            }`}
+                        >
+                            <span
+                                className="w-1.5 h-1.5 rounded-full"
+                                style={{ backgroundColor: dotColor }}
+                            />
+                            {ov.label}
+                        </button>
+                    );
+                })}
+            </div>
 
             {/* Chart Container */}
             <div ref={chartContainerRef} className="flex-1 w-full min-h-0" />

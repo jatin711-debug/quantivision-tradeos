@@ -399,13 +399,15 @@ class TradingEngine:
         # Create target variable (next day return direction)
         df['target'] = (df['close'].shift(-1) > df['close']).astype(int)
         
-        # Drop rows with NaN - only drop rows where critical columns are NaN
+        # Drop rows without valid target/price and forward-fill sparse gaps without injecting artificial zeros
         initial_len = len(df)
-        # Keep rows where we have at least the basic features
         df = df.dropna(subset=['close', 'target'])
-        # Fill remaining NaN with 0 for features (after warmup period)
-        df = df.fillna(0)
-        logger.info(f"Dropped {initial_len - len(df)} rows with NaN values, {len(df)} rows remaining")
+        df = df.replace([np.inf, -np.inf], np.nan).ffill()
+        warmup_trim = min(50, max(0, len(df) // 10))
+        if warmup_trim > 0 and len(df) > warmup_trim + 50:
+            df = df.iloc[warmup_trim:]
+        df = df.dropna()
+        logger.info(f"Cleaned feature matrix: dropped {initial_len - len(df)} warmup/NaN rows, {len(df)} rows remaining")
         
         return df
     
@@ -973,20 +975,25 @@ class TradingEngine:
                 'hft_enabled': use_hft and self.use_hft,
             }
         
-        # Generate signals (will use HFT if enabled)
-        signals_df = self.generate_signals(df, symbol, use_hft_signals=use_hft)
-        
-        # Run backtest
+        # Generate signals and run backtest STRICTLY out-of-sample when a model was trained
+        if mode == 'backtest' and train_model:
+            oos_start = int(len(df) * 0.8) + 1  # Strictly after the 80% training split
+            eval_df = df.iloc[oos_start:]
+            eval_prices = data['price_data'].loc[eval_df.index.intersection(data['price_data'].index)]
+            logger.info(f"Evaluating backtest strictly out-of-sample on {len(eval_df)} bars (train split excluded)")
+            signals_df = self.generate_signals(eval_df, symbol, use_hft_signals=use_hft)
+            result = self.backtest(eval_prices, signals_df)
+        else:
+            signals_df = self.generate_signals(df, symbol, use_hft_signals=use_hft)
+            result = self.backtest(data['price_data'], signals_df) if mode == 'backtest' else None
+
         if mode == 'backtest':
-            result = self.backtest(data['price_data'], signals_df)
-            
             if plot_results:
                 try:
                     self.backtest_engine.plot_results()
                 except Exception as e:
                     logger.warning(f"Could not plot results: {e}")
         else:
-            result = None
             # For live mode, get latest signals
             latest_signal = signals_df.iloc[-1]
             logger.info(f"\n📊 LATEST SIGNAL FOR {symbol}:")

@@ -178,26 +178,27 @@ class BacktestEngine:
             short_entries = signals == -1
             short_exits = signals == 1
         
-        # Prepare stop loss and take profit
+        # Prepare stop loss and take profit (never collapse via full-series mean which causes look-ahead bias)
         sl_stop = None
         tp_stop = None
         
         if self.config.use_stop_loss and stop_loss is not None:
             if isinstance(stop_loss, (int, float)):
-                sl_stop = stop_loss
+                sl_stop = float(stop_loss)
             else:
-                # For variable stop loss, use the mean as approximation
-                sl_stop = float(np.nanmean(stop_loss))
+                sl_arr = np.asarray(stop_loss, dtype=float)
+                sl_stop = pd.Series(sl_arr[-len(close):], index=close.index).ffill().bfill()
         
         if self.config.use_take_profit and take_profit is not None:
             if isinstance(take_profit, (int, float)):
-                tp_stop = take_profit
+                tp_stop = float(take_profit)
             else:
-                tp_stop = float(np.nanmean(take_profit))
+                tp_arr = np.asarray(take_profit, dtype=float)
+                tp_stop = pd.Series(tp_arr[-len(close):], index=close.index).ffill().bfill()
         
-        # Run long strategy
+        # Run unified Long + Short VectorBT portfolio (previously short_portfolio was computed and discarded)
         try:
-            long_portfolio = vbt.Portfolio.from_signals(
+            pf_kwargs = dict(
                 close=close,
                 entries=entries,
                 exits=exits,
@@ -210,28 +211,10 @@ class BacktestEngine:
                 tp_stop=tp_stop,
                 freq=self.config.freq,
             )
-            
-            # Run short strategy if allowed
             if self.config.allow_shorting:
-                short_portfolio = vbt.Portfolio.from_signals(
-                    close=close,
-                    entries=short_entries,
-                    exits=short_exits,
-                    init_cash=self.config.initial_capital,
-                    size=self.config.position_size,
-                    size_type='percent',
-                    fees=self.config.commission,
-                    slippage=self.config.slippage,
-                    direction='shortonly',  # Updated for newer VectorBT API
-                    sl_stop=sl_stop,
-                    tp_stop=tp_stop,
-                    freq=self.config.freq,
-                )
-                
-                # Combine portfolios (simplified: use long only for now)
-                self.portfolio = long_portfolio
-            else:
-                self.portfolio = long_portfolio
+                pf_kwargs['short_entries'] = short_entries
+                pf_kwargs['short_exits'] = short_exits
+            self.portfolio = vbt.Portfolio.from_signals(**pf_kwargs)
             
         except Exception as e:
             logger.warning(f"VectorBT error: {e}. Using simplified backtest.")

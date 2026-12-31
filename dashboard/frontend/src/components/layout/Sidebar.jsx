@@ -9,12 +9,14 @@ import {
     LineChart,
     History,
     BarChart3,
+    FlaskConical,
     Settings,
     Zap,
 } from 'lucide-react';
 
 const SIDEBAR_ITEMS = [
     { id: 'dashboard', icon: LayoutDashboard, label: 'Dashboard', active: true },
+    { id: 'backtest', icon: FlaskConical, label: 'Nautilus Backtest Lab' },
     { id: 'watchlist', icon: Eye, label: 'Watchlist' },
     { id: 'positions', icon: LineChart, label: 'Positions' },
     { id: 'history', icon: History, label: 'Trade History' },
