@@ -30,6 +30,8 @@
   /* Semantic Accents */
   --accent-primary: #3b82f6;
   --accent-primary-hover: #2563eb;
+  --accent-primary-fg: #ffffff;
+  --accent-primary-border: rgba(59, 130, 246, 0.28);
   --accent-cyan: #22d3ee;
   --accent-success: #10b981;
   --accent-success-soft: rgba(16, 185, 129, 0.13);
@@ -49,6 +51,47 @@
   --chart-grid: rgba(255, 255, 255, 0.04);
   --chart-text: #7b879e;
   --chart-border: rgba(255, 255, 255, 0.08);
+}
+
+/* Pitch Black & Brushed Silver (Vercel / Grok Noir aesthetic) */
+[data-theme="black"] {
+  --bg-canvas: #000000;
+  --bg-primary: #050505;
+  --bg-secondary: #0a0a0a;
+  --bg-tertiary: #121214;
+  --bg-elevated: #18181b;
+  --bg-hover: rgba(255, 255, 255, 0.055);
+  --bg-active: rgba(255, 255, 255, 0.10);
+
+  --text-primary: #f5f5f7;
+  --text-secondary: #a1a1aa;
+  --text-muted: #63636e;
+
+  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border-default: rgba(255, 255, 255, 0.12);
+  --border-strong: rgba(255, 255, 255, 0.20);
+
+  --accent-primary: #e4e4e7;
+  --accent-primary-hover: #ffffff;
+  --accent-primary-fg: #09090b;
+  --accent-primary-border: rgba(255, 255, 255, 0.22);
+  --accent-cyan: #d4d4d8;
+  --accent-success: #10b981;
+  --accent-success-soft: rgba(16, 185, 129, 0.12);
+  --accent-danger: #f43f5e;
+  --accent-danger-soft: rgba(244, 63, 94, 0.12);
+  --accent-warning: #f59e0b;
+  --accent-warning-soft: rgba(245, 158, 11, 0.12);
+  --accent-purple: #a1a1aa;
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.6);
+  --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.7);
+  --shadow-lg: 0 18px 42px rgba(0, 0, 0, 0.85);
+
+  --chart-bg: #050505;
+  --chart-grid: rgba(255, 255, 255, 0.038);
+  --chart-text: #71717a;
+  --chart-border: rgba(255, 255, 255, 0.10);
 }
 
 [data-theme="light"] {
@@ -278,7 +321,7 @@ body {
 .sidebar-btn.active {
   background: var(--bg-active);
   color: var(--accent-primary);
-  border-color: rgba(59, 130, 246, 0.25);
+  border-color: var(--accent-primary-border, rgba(59, 130, 246, 0.25));
 }
 
 .sidebar-btn.active::before {
@@ -377,7 +420,7 @@ body {
 
 .btn-primary {
   background: var(--accent-primary);
-  color: #ffffff;
+  color: var(--accent-primary-fg, #ffffff);
 }
 .btn-primary:hover:not(:disabled) {
   background: var(--accent-primary-hover);

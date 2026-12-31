@@ -1,4 +1,6 @@
-# Python HFT Engine — NautilusTrader Hybrid Quantitative Platform
+# QuantiVision Terminal — Hybrid Quantitative Platform
+
+> Powered by **[QuantiVision](https://www.quantivision.ca/)** — Quantitative Research & Execution Systems.
 
 An institutional-grade hybrid trading and research platform combining **[NautilusTrader](https://nautilustrader.io/)** (Rust-native event-driven core), a **leak-free Python ML alpha pipeline**, **50 free unlimited compiled $O(1)$ & causal price-action indicators**, **optional 4 GB VRAM GPU Time-Series Foundation Models** (Amazon Chronos-3 & Google TimesFM 2.5), **Maker-First execution**, and a **unified real-time React + TradingView Lightweight Charts terminal** across **Crypto** and **US Equities**.
 
@@ -335,6 +337,12 @@ Latest verification covers **17/17 passing tests**, including:
 - Deterministic NautilusTrader backtests, Maker-First execution, OFI tracking, and kill switches
 - SQLite trade/position persistence across simulated server restarts
 - `/api/candles/{market}/{symbol}`, `/api/live/alpaca/state`, Alpaca crypto short guardrails, and `/api/forecast` non-crossing quantiles + text steering
+
+---
+
+## Credits
+
+Built and branded for **[QuantiVision](https://www.quantivision.ca/)** (`https://www.quantivision.ca/`).
 
 ---
 

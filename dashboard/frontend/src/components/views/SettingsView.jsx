@@ -13,8 +13,11 @@ import {
     XCircle,
     Sun,
     Moon,
+    Contrast,
     Server,
+    ExternalLink,
 } from 'lucide-react';
+import { QuantiVisionMark } from '../BrandLogo';
 import { selectTheme, setTheme } from '../../store/themeSlice';
 import { selectGlobalStats } from '../../store/tradingSlice';
 import { selectViewTimeframe, setViewTimeframe, selectTimeframes } from '../../store/uiSlice';
@@ -125,15 +128,21 @@ export const SettingsView = ({ sendMessage }) => {
                         <div>
                             <div className="text-xs font-medium">Color Theme</div>
                             <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                                Obsidian Dark or Institutional Light
+                                Pitch Black &amp; Silver, Slate Dark, or Paper Light
                             </div>
                         </div>
                         <div className="segmented-control">
                             <button
+                                onClick={() => dispatch(setTheme('black'))}
+                                className={`segmented-btn ${theme === 'black' ? 'active' : ''}`}
+                            >
+                                <Contrast className="w-3.5 h-3.5" /> Black
+                            </button>
+                            <button
                                 onClick={() => dispatch(setTheme('dark'))}
                                 className={`segmented-btn ${theme === 'dark' ? 'active' : ''}`}
                             >
-                                <Moon className="w-3.5 h-3.5" /> Dark
+                                <Moon className="w-3.5 h-3.5" /> Slate
                             </button>
                             <button
                                 onClick={() => dispatch(setTheme('light'))}
@@ -288,6 +297,31 @@ export const SettingsView = ({ sendMessage }) => {
                         <pre>{rebalOutput.ok ? JSON.stringify(rebalOutput.data, null, 2) : rebalOutput.error}</pre>
                     </div>
                 )}
+            </div>
+
+            {/* Credits & Attribution */}
+            <div className="surface-panel p-3.5 flex items-center justify-between flex-wrap gap-3">
+                <div className="flex items-center gap-3">
+                    <QuantiVisionMark size={32} />
+                    <div>
+                        <div className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
+                            QuantiVision Terminal
+                        </div>
+                        <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                            Quantitative Research &amp; Execution Systems · Credits to QuantiVision
+                        </div>
+                    </div>
+                </div>
+
+                <a
+                    href="https://www.quantivision.ca/"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn btn-ghost py-1.5 text-xs"
+                >
+                    <span>quantivision.ca</span>
+                    <ExternalLink className="w-3.5 h-3.5" />
+                </a>
             </div>
         </div>
     );

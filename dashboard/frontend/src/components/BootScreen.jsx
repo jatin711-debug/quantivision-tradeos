@@ -1,73 +1,110 @@
 /**
- * BootScreen — Institutional Terminal Initialization & GPU Model Pre-Warm Screen
- * Polls GET /api/boot/status while feeds & CUDA foundation models (Chronos-3 Base + TimesFM 3.0)
- * load into VRAM, with a non-blocking skip option to enter the terminal immediately.
+ * BootScreen — QuantiVision Institutional Launch & GPU Telemetry Sequence
+ * Displays real backend/CUDA startup progress with a smooth, deliberate staged
+ * cadence (~2.8s minimum) and graceful fade-out into the trading terminal.
  */
 
-import { useEffect, useState } from 'react';
-import { CheckCircle2, Loader2, Cpu, Radio, Sparkles, ArrowRight, AlertCircle } from 'lucide-react';
+import { useEffect, useState, useRef } from 'react';
+import { Check, Loader2, Cpu, Radio, ShieldCheck, ArrowRight, AlertCircle } from 'lucide-react';
+import { QuantiVisionMark } from './BrandLogo';
 
 const API_BASE = 'http://localhost:8000';
 
-const StepRow = ({ label, detail, status }) => {
-    // status: 'done' | 'loading' | 'pending' | 'warn'
+const STAGES = [
+    { id: 'feeds', label: 'Market Data & Orderbook Streams' },
+    { id: 'cuda', label: 'CUDA Hardware & VRAM Allocation' },
+    { id: 'chronos', label: 'Amazon Chronos-3 Base (473M · FP16)' },
+    { id: 'timesfm', label: 'Google TimesFM 3.0 (330M · PyTorch)' },
+];
+
+const SubsystemRow = ({ index, label, detail, state }) => {
+    // state: 'done' | 'active' | 'pending' | 'warn'
     return (
         <div
-            className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-md"
+            className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg transition-all duration-300"
             style={{
-                background: 'var(--bg-tertiary)',
+                background:
+                    state === 'active'
+                        ? 'var(--bg-active)'
+                        : state === 'done'
+                            ? 'rgba(16, 185, 129, 0.04)'
+                            : 'var(--bg-tertiary)',
                 border: `1px solid ${
-                    status === 'loading'
-                        ? 'rgba(59, 130, 246, 0.45)'
-                        : status === 'done'
-                            ? 'rgba(16, 185, 129, 0.25)'
+                    state === 'active'
+                        ? 'var(--accent-primary-border)'
+                        : state === 'done'
+                            ? 'rgba(16, 185, 129, 0.22)'
                             : 'var(--border-subtle)'
                 }`,
+                opacity: state === 'pending' ? 0.55 : 1,
             }}
         >
-            <div className="flex items-center gap-2.5 min-w-0">
-                {status === 'done' && (
-                    <CheckCircle2 className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-success)' }} />
-                )}
-                {status === 'loading' && (
-                    <Loader2 className="w-4 h-4 shrink-0 animate-spin" style={{ color: 'var(--accent-primary)' }} />
-                )}
-                {status === 'pending' && (
-                    <span
-                        className="w-3.5 h-3.5 rounded-full shrink-0 border"
-                        style={{ borderColor: 'var(--border-strong)' }}
-                    />
-                )}
-                {status === 'warn' && (
-                    <AlertCircle className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-warning)' }} />
-                )}
+            <div className="flex items-center gap-3 min-w-0">
+                <div
+                    className="w-6 h-6 rounded-md flex items-center justify-center shrink-0 font-mono text-[10px] font-semibold transition-colors duration-300"
+                    style={{
+                        background:
+                            state === 'done'
+                                ? 'var(--accent-success-soft)'
+                                : state === 'active'
+                                    ? 'var(--bg-active)'
+                                    : state === 'warn'
+                                        ? 'var(--accent-warning-soft)'
+                                        : 'var(--bg-secondary)',
+                        color:
+                            state === 'done'
+                                ? 'var(--accent-success)'
+                                : state === 'active'
+                                    ? 'var(--accent-primary)'
+                                    : state === 'warn'
+                                        ? 'var(--accent-warning)'
+                                        : 'var(--text-muted)',
+                    }}
+                >
+                    {state === 'done' ? (
+                        <Check className="w-3.5 h-3.5" strokeWidth={2.5} />
+                    ) : state === 'active' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : state === 'warn' ? (
+                        <AlertCircle className="w-3.5 h-3.5" />
+                    ) : (
+                        `0${index + 1}`
+                    )}
+                </div>
+
                 <div className="min-w-0">
-                    <div className="text-xs font-medium truncate" style={{ color: 'var(--text-primary)' }}>
+                    <div
+                        className="text-xs font-medium truncate tracking-tight"
+                        style={{ color: 'var(--text-primary)' }}
+                    >
                         {label}
                     </div>
-                    <div className="text-[11px] truncate" style={{ color: 'var(--text-muted)' }}>
+                    <div
+                        className="text-[11px] font-mono truncate mt-0.5"
+                        style={{ color: 'var(--text-muted)' }}
+                    >
                         {detail}
                     </div>
                 </div>
             </div>
 
             <span
-                className={`pill shrink-0 ${
-                    status === 'done'
+                className={`pill shrink-0 font-mono ${
+                    state === 'done'
                         ? 'pill-success'
-                        : status === 'loading'
+                        : state === 'active'
                             ? 'pill-primary'
-                            : status === 'warn'
+                            : state === 'warn'
                                 ? 'pill-warning'
                                 : 'pill-neutral'
                 }`}
             >
-                {status === 'done'
-                    ? 'Ready'
-                    : status === 'loading'
-                        ? 'Loading'
-                        : status === 'warn'
-                            ? 'Skipped'
+                {state === 'done'
+                    ? 'Online'
+                    : state === 'active'
+                        ? 'Syncing'
+                        : state === 'warn'
+                            ? 'Standby'
                             : 'Queued'}
             </span>
         </div>
@@ -77,7 +114,14 @@ const StepRow = ({ label, detail, status }) => {
 export const BootScreen = ({ wsConnected, hasMarketData, onReady, onSkip }) => {
     const [boot, setBoot] = useState(null);
     const [pollError, setPollError] = useState(false);
+    // Deliberate staged reveal (0..4) so even warm-cache boots feel crisp & readable
+    const [revealedStep, setRevealedStep] = useState(0);
+    const [displayProgress, setDisplayProgress] = useState(6);
+    const [exiting, setExiting] = useState(false);
+    const mountedAtRef = useRef(Date.now());
+    const completedRef = useRef(false);
 
+    // Poll backend boot telemetry
     useEffect(() => {
         let active = true;
         let timer = null;
@@ -90,18 +134,11 @@ export const BootScreen = ({ wsConnected, hasMarketData, onReady, onSkip }) => {
                 if (!active) return;
                 setBoot(data);
                 setPollError(false);
-
-                if (data.ready && wsConnected && hasMarketData) {
-                    setTimeout(() => {
-                        if (active) onReady?.();
-                    }, 450);
-                    return;
-                }
             } catch {
                 if (active) setPollError(true);
             }
-            if (active) {
-                timer = setTimeout(poll, 600);
+            if (active && !completedRef.current) {
+                timer = setTimeout(poll, 550);
             }
         };
 
@@ -110,217 +147,346 @@ export const BootScreen = ({ wsConnected, hasMarketData, onReady, onSkip }) => {
             active = false;
             if (timer) clearTimeout(timer);
         };
-    }, [wsConnected, hasMarketData, onReady]);
+    }, []);
+
+    // Smoothly advance staged visual milestones (~520ms cadence) capped by actual backend readiness
+    useEffect(() => {
+        const hw = boot?.hardware;
+        const gpu = boot?.gpu;
+        const feeds = boot?.feeds;
+
+        const feedsDone = Boolean(feeds?.ready && wsConnected);
+        const hwDone = Boolean(hw);
+        const chronosDone = Boolean(
+            hw && (gpu?.chronos3_loaded || !hw.chronos_installed || hw.device === 'cpu' || gpu?.ready)
+        );
+        const timesfmDone = Boolean(
+            hw && (gpu?.timesfm3_loaded || !hw.timesfm_installed || hw.device === 'cpu' || hw.low_vram_mode || gpu?.ready)
+        );
+
+        let maxAllowed = 0;
+        if (feedsDone) maxAllowed = 1;
+        if (feedsDone && hwDone) maxAllowed = 2;
+        if (feedsDone && hwDone && chronosDone) maxAllowed = 3;
+        if (feedsDone && hwDone && chronosDone && timesfmDone && boot?.ready && hasMarketData) {
+            maxAllowed = 4;
+        }
+
+        if (revealedStep < maxAllowed) {
+            const delay = revealedStep === 0 ? 480 : 540;
+            const t = setTimeout(() => {
+                setRevealedStep((prev) => Math.min(prev + 1, maxAllowed));
+            }, delay);
+            return () => clearTimeout(t);
+        }
+    }, [boot, wsConnected, hasMarketData, revealedStep]);
+
+    // Smoothly interpolate displayed progress bar
+    useEffect(() => {
+        const backendPct = boot?.overall_progress ?? 10;
+        const stagedPct = [10, 32, 58, 84, 100][revealedStep] ?? 100;
+        const target = Math.min(stagedPct, Math.max(stagedPct === 100 ? 100 : 0, backendPct));
+        const clampedTarget = revealedStep === 4 ? 100 : Math.min(stagedPct, Math.max(12, backendPct));
+
+        const interval = setInterval(() => {
+            setDisplayProgress((curr) => {
+                if (curr >= clampedTarget) return clampedTarget;
+                const step = Math.max(1, Math.ceil((clampedTarget - curr) / 5));
+                return Math.min(clampedTarget, curr + step);
+            });
+        }, 40);
+        return () => clearInterval(interval);
+    }, [boot?.overall_progress, revealedStep]);
+
+    // Hold briefly at 100% ("All Systems Nominal"), then fade cleanly into terminal
+    useEffect(() => {
+        if (revealedStep < 4 || completedRef.current) return;
+        const elapsed = Date.now() - mountedAtRef.current;
+        const minDurationMs = 2700;
+        const holdMs = Math.max(650, minDurationMs - elapsed);
+
+        const fadeTimer = setTimeout(() => {
+            completedRef.current = true;
+            setExiting(true);
+            setTimeout(() => onReady?.(), 360);
+        }, holdMs);
+
+        return () => clearTimeout(fadeTimer);
+    }, [revealedStep, onReady]);
 
     const hw = boot?.hardware;
     const gpu = boot?.gpu;
     const feeds = boot?.feeds;
-    const progress = boot?.overall_progress ?? (wsConnected ? 15 : 5);
-    const vramUsed = gpu?.vram_allocated_mb ?? 0;
+
+    const vramUsed = revealedStep >= 3 ? (gpu?.vram_allocated_mb ?? 0) : revealedStep === 2 ? Math.round((gpu?.vram_allocated_mb ?? 0) * 0.45) : 0;
     const vramTotal = gpu?.vram_total_mb || (hw?.vram_gb ? hw.vram_gb * 1024 : 0);
     const vramPct = vramTotal > 0 ? Math.min(100, (vramUsed / vramTotal) * 100) : 0;
 
-    const feedStatus = feeds?.ready && wsConnected ? 'done' : 'loading';
-    const hwStatus = hw ? 'done' : 'loading';
+    const getStepState = (idx) => {
+        if (idx === 0) return revealedStep >= 1 ? 'done' : 'active';
+        if (idx === 1) return revealedStep >= 2 ? 'done' : revealedStep === 1 ? 'active' : 'pending';
+        if (idx === 2) {
+            if (revealedStep >= 3) return gpu?.chronos3_loaded ? 'done' : 'warn';
+            return revealedStep === 2 ? 'active' : 'pending';
+        }
+        if (idx === 3) {
+            if (revealedStep >= 4) return gpu?.timesfm3_loaded ? 'done' : 'warn';
+            return revealedStep === 3 ? 'active' : 'pending';
+        }
+        return 'pending';
+    };
 
-    const chronosStatus = !hw
-        ? 'pending'
-        : !hw.chronos_installed || hw.device === 'cpu'
-            ? 'warn'
-            : gpu?.chronos3_loaded
-                ? 'done'
-                : gpu?.stage === 'loading_chronos3'
-                    ? 'loading'
-                    : gpu?.ready
-                        ? 'warn'
-                        : 'pending';
+    const stepDetails = [
+        feeds
+            ? `Crypto ${feeds.crypto_loaded}/${feeds.crypto_total} pairs · Equities ${feeds.stocks_loaded}/${feeds.stocks_total} tickers`
+            : 'Establishing Binance Vision & Equities WebSocket feeds...',
+        hw
+            ? `${hw.gpu_name} · ${hw.vram_gb.toFixed(1)} GB VRAM · ${hw.low_vram_mode ? 'Sequential Offload' : 'Full Resident Mode'}`
+            : 'Inspecting PyTorch CUDA device & memory budget...',
+        gpu?.chronos3_loaded && revealedStep >= 3
+            ? `Hot in VRAM · ${gpu.chronos3_id}`
+            : 'Loading zero-shot probabilistic quantile weights...',
+        gpu?.timesfm3_loaded && revealedStep >= 4
+            ? `Hot in VRAM · ${gpu.timesfm3_id}`
+            : 'Loading foundation transformer weights for ensemble...',
+    ];
 
-    const timesfmStatus = !hw
-        ? 'pending'
-        : !hw.timesfm_installed || hw.device === 'cpu' || hw.low_vram_mode
-            ? 'warn'
-            : gpu?.timesfm3_loaded
-                ? 'done'
-                : gpu?.stage === 'loading_timesfm3'
-                    ? 'loading'
-                    : gpu?.ready
-                        ? 'warn'
-                        : 'pending';
+    const statusLine =
+        pollError
+            ? 'Awaiting QuantiVision backend daemon on localhost:8000...'
+            : revealedStep >= 4
+                ? 'All subsystems nominal — launching workspace...'
+                : revealedStep === 3
+                    ? 'Verifying Google TimesFM 3.0 CUDA tensor resident state...'
+                    : revealedStep === 2
+                        ? 'Verifying Amazon Chronos-3 Base FP16 weights on GPU...'
+                        : revealedStep === 1
+                            ? `Calibrating ${hw?.gpu_name || 'CUDA'} runtime...`
+                            : 'Synchronizing live market streams & execution ledger...';
 
     return (
         <div
-            className="min-h-screen w-full flex items-center justify-center p-6"
-            style={{ background: 'var(--bg-canvas)' }}
+            className="min-h-screen w-full flex items-center justify-center p-6 relative overflow-hidden transition-opacity duration-300"
+            style={{
+                background: 'var(--bg-canvas)',
+                opacity: exiting ? 0 : 1,
+            }}
         >
+            {/* Subtle Institutional Precision Grid Backdrop */}
             <div
-                className="surface-panel w-full max-w-lg p-6 space-y-5"
-                style={{ boxShadow: 'var(--shadow-lg)' }}
+                className="pointer-events-none absolute inset-0"
+                style={{
+                    backgroundImage:
+                        'linear-gradient(to right, rgba(148,163,184,0.04) 1px, transparent 1px), linear-gradient(to bottom, rgba(148,163,184,0.04) 1px, transparent 1px)',
+                    backgroundSize: '36px 36px',
+                    maskImage: 'radial-gradient(ellipse 70% 70% at 50% 50%, black 20%, transparent 100%)',
+                    WebkitMaskImage: 'radial-gradient(ellipse 70% 70% at 50% 50%, black 20%, transparent 100%)',
+                }}
+            />
+
+            <div
+                className="relative w-full max-w-[540px] rounded-xl overflow-hidden transition-transform duration-300"
+                style={{
+                    background: 'var(--bg-secondary)',
+                    border: '1px solid var(--border-strong)',
+                    boxShadow: 'var(--shadow-lg)',
+                    transform: exiting ? 'scale(0.985)' : 'scale(1)',
+                }}
             >
-                {/* Brand Header */}
-                <div className="flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-3">
-                        <div
-                            className="w-10 h-10 rounded-lg flex items-center justify-center font-mono font-bold text-sm"
-                            style={{ background: 'var(--accent-primary)', color: '#ffffff' }}
-                        >
-                            NT
-                        </div>
-                        <div>
-                            <h1 className="text-base font-semibold tracking-tight">
-                                Nautilus Terminal
-                            </h1>
-                            <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                                Initializing Rust Engine, Market Feeds &amp; Local CUDA Models
-                            </p>
-                        </div>
-                    </div>
-
-                    <span className="font-mono text-sm font-bold" style={{ color: 'var(--accent-primary)' }}>
-                        {progress}%
-                    </span>
-                </div>
-
-                {/* Overall Progress Bar */}
-                <div className="space-y-1.5">
+                {/* Precision 2px Top Accent Progress Rail */}
+                <div className="w-full h-[2px]" style={{ background: 'var(--bg-tertiary)' }}>
                     <div
-                        className="w-full h-1.5 rounded-full overflow-hidden"
-                        style={{ background: 'var(--bg-tertiary)' }}
-                    >
-                        <div
-                            className="h-full transition-all duration-300"
-                            style={{
-                                width: `${Math.max(4, progress)}%`,
-                                background: 'var(--accent-primary)',
-                            }}
-                        />
-                    </div>
-                    <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                        <span className="truncate">
-                            {pollError
-                                ? 'Waiting for FastAPI backend on localhost:8000...'
-                                : gpu?.message || 'Bootstrapping services...'}
-                        </span>
-                        {hw?.gpu_name && (
-                            <span className="font-mono shrink-0 ml-2" style={{ color: 'var(--text-secondary)' }}>
-                                {hw.device.toUpperCase()}
-                            </span>
-                        )}
-                    </div>
-                </div>
-
-                {/* Boot Checklist */}
-                <div className="space-y-2">
-                    <StepRow
-                        label="Market Data & WebSocket Streams"
-                        detail={
-                            feeds
-                                ? `Crypto ${feeds.crypto_loaded}/${feeds.crypto_total} · Equities ${feeds.stocks_loaded}/${feeds.stocks_total}`
-                                : 'Connecting to Binance Vision & Equities feeds...'
-                        }
-                        status={feedStatus}
-                    />
-                    <StepRow
-                        label="Hardware & CUDA Runtime"
-                        detail={
-                            hw
-                                ? `${hw.gpu_name} · ${hw.vram_gb} GB VRAM · ${
-                                      hw.low_vram_mode ? 'Sequential Offload' : 'Full Resident VRAM'
-                                  }`
-                                : 'Probing PyTorch CUDA device...'
-                        }
-                        status={hwStatus}
-                    />
-                    <StepRow
-                        label="Amazon Chronos-3 Base (473M · fp16)"
-                        detail={
-                            gpu?.chronos3_loaded
-                                ? `Resident in CUDA VRAM (${gpu.chronos3_id})`
-                                : gpu?.stage === 'loading_chronos3'
-                                    ? 'Transferring weights to GPU memory...'
-                                    : 'Zero-shot probabilistic quantile cone + event steering'
-                        }
-                        status={chronosStatus}
-                    />
-                    <StepRow
-                        label="Google TimesFM 3.0 (330M · PyTorch)"
-                        detail={
-                            gpu?.timesfm3_loaded
-                                ? `Resident in CUDA VRAM (${gpu.timesfm3_id})`
-                                : gpu?.stage === 'loading_timesfm3'
-                                    ? 'Transferring weights to GPU memory...'
-                                    : 'Foundation time-series transformer for ensemble mode'
-                        }
-                        status={timesfmStatus}
-                    />
-                </div>
-
-                {/* Live GPU VRAM Meter */}
-                {vramTotal > 0 && (
-                    <div
-                        className="p-3 rounded-md space-y-1.5"
+                        className="h-full transition-all duration-300 ease-out"
                         style={{
-                            background: 'var(--bg-tertiary)',
+                            width: `${displayProgress}%`,
+                            background:
+                                revealedStep >= 4
+                                    ? 'var(--accent-success)'
+                                    : 'linear-gradient(90deg, var(--accent-primary), var(--accent-cyan))',
+                        }}
+                    />
+                </div>
+
+                <div className="p-6 space-y-5">
+                    {/* Centered / Left-Aligned Institutional Brand Header */}
+                    <div className="flex items-center justify-between gap-4">
+                        <div className="flex items-center gap-3.5">
+                            <QuantiVisionMark size={46} />
+                            <div>
+                                <div className="flex items-center gap-2">
+                                    <h1
+                                        className="text-base font-semibold tracking-tight"
+                                        style={{ color: 'var(--text-primary)' }}
+                                    >
+                                        QuantiVision
+                                    </h1>
+                                    <span
+                                        className="px-1.5 py-0.5 rounded text-[9px] font-mono font-semibold uppercase tracking-widest"
+                                        style={{
+                                            background: 'var(--bg-tertiary)',
+                                            border: '1px solid var(--border-default)',
+                                            color: 'var(--text-secondary)',
+                                        }}
+                                    >
+                                        v3.0
+                                    </span>
+                                </div>
+                                <p
+                                    className="text-[11px] font-mono uppercase tracking-[0.14em] mt-0.5"
+                                    style={{ color: 'var(--text-muted)' }}
+                                >
+                                    Quantitative Execution Terminal
+                                </p>
+                            </div>
+                        </div>
+
+                        <div className="text-right">
+                            <div
+                                className="font-mono text-lg font-bold leading-none"
+                                style={{
+                                    color: revealedStep >= 4 ? 'var(--accent-success)' : 'var(--text-primary)',
+                                }}
+                            >
+                                {displayProgress}%
+                            </div>
+                            <div
+                                className="text-[10px] font-mono uppercase tracking-wider mt-1"
+                                style={{ color: 'var(--text-muted)' }}
+                            >
+                                {revealedStep >= 4 ? 'Nominal' : 'Booting'}
+                            </div>
+                        </div>
+                    </div>
+
+                    {/* Hardware & Engine Telemetry Strip */}
+                    <div
+                        className="grid grid-cols-3 gap-2 p-2.5 rounded-lg text-[11px]"
+                        style={{
+                            background: 'var(--bg-primary)',
                             border: '1px solid var(--border-subtle)',
                         }}
                     >
-                        <div className="flex items-center justify-between text-[11px]">
-                            <span className="flex items-center gap-1.5 font-medium" style={{ color: 'var(--text-secondary)' }}>
-                                <Cpu className="w-3.5 h-3.5" style={{ color: 'var(--accent-cyan)' }} />
-                                GPU VRAM Allocation
-                            </span>
-                            <span className="font-mono font-semibold" style={{ color: 'var(--text-primary)' }}>
-                                {vramUsed.toFixed(0)} / {vramTotal.toFixed(0)} MB ({vramPct.toFixed(0)}%)
-                            </span>
+                        <div>
+                            <div className="text-[9px] font-mono uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                                Core Engine
+                            </div>
+                            <div className="font-mono font-semibold mt-0.5 truncate">Nautilus Rust</div>
                         </div>
-                        <div
-                            className="w-full h-1.5 rounded-full overflow-hidden"
-                            style={{ background: 'var(--bg-secondary)' }}
-                        >
-                            <div
-                                className="h-full transition-all duration-300"
-                                style={{
-                                    width: `${Math.max(2, vramPct)}%`,
-                                    background: vramPct > 88 ? 'var(--accent-warning)' : 'var(--accent-cyan)',
-                                }}
+                        <div>
+                            <div className="text-[9px] font-mono uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                                Accelerator
+                            </div>
+                            <div className="font-mono font-semibold mt-0.5 truncate" style={{ color: 'var(--accent-cyan)' }}>
+                                {hw ? `${hw.device.toUpperCase()} · ${hw.vram_gb.toFixed(0)}GB` : 'Detecting...'}
+                            </div>
+                        </div>
+                        <div>
+                            <div className="text-[9px] font-mono uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                                Feature Engine
+                            </div>
+                            <div className="font-mono font-semibold mt-0.5 truncate">50 O(1) Causal</div>
+                        </div>
+                    </div>
+
+                    {/* Staged Subsystem Checklist */}
+                    <div className="space-y-2">
+                        {STAGES.map((st, idx) => (
+                            <SubsystemRow
+                                key={st.id}
+                                index={idx}
+                                label={st.label}
+                                detail={stepDetails[idx]}
+                                state={getStepState(idx)}
                             />
+                        ))}
+                    </div>
+
+                    {/* Live GPU VRAM Allocation Meter */}
+                    {vramTotal > 0 && (
+                        <div
+                            className="px-3.5 py-2.5 rounded-lg space-y-1.5"
+                            style={{
+                                background: 'var(--bg-primary)',
+                                border: '1px solid var(--border-subtle)',
+                            }}
+                        >
+                            <div className="flex items-center justify-between text-[11px]">
+                                <span
+                                    className="flex items-center gap-1.5 font-medium"
+                                    style={{ color: 'var(--text-secondary)' }}
+                                >
+                                    <Cpu className="w-3.5 h-3.5" style={{ color: 'var(--accent-cyan)' }} />
+                                    Resident GPU Memory
+                                </span>
+                                <span className="font-mono font-semibold" style={{ color: 'var(--text-primary)' }}>
+                                    {vramUsed.toLocaleString(undefined, { maximumFractionDigits: 0 })} /{' '}
+                                    {vramTotal.toLocaleString(undefined, { maximumFractionDigits: 0 })} MB
+                                    <span className="ml-1.5" style={{ color: 'var(--text-muted)' }}>
+                                        ({vramPct.toFixed(0)}%)
+                                    </span>
+                                </span>
+                            </div>
+                            <div
+                                className="w-full h-1.5 rounded-full overflow-hidden"
+                                style={{ background: 'var(--bg-tertiary)' }}
+                            >
+                                <div
+                                    className="h-full transition-all duration-500 ease-out"
+                                    style={{
+                                        width: `${Math.max(2, vramPct)}%`,
+                                        background:
+                                            vramPct > 88
+                                                ? 'var(--accent-warning)'
+                                                : 'linear-gradient(90deg, var(--accent-primary), var(--accent-cyan))',
+                                    }}
+                                />
+                            </div>
                         </div>
-                    </div>
-                )}
+                    )}
 
-                {gpu?.error && (
+                    {/* Status Line + Footer */}
                     <div
-                        className="px-3 py-2 rounded text-[11px]"
-                        style={{
-                            background: 'var(--accent-warning-soft)',
-                            color: 'var(--accent-warning)',
-                        }}
+                        className="flex items-center justify-between gap-3 pt-3"
+                        style={{ borderTop: '1px solid var(--border-subtle)' }}
                     >
-                        {gpu.error}
-                    </div>
-                )}
+                        <div className="flex items-center gap-2 min-w-0 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                            {revealedStep >= 4 ? (
+                                <ShieldCheck className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-success)' }} />
+                            ) : (
+                                <Radio
+                                    className="w-3.5 h-3.5 shrink-0 animate-pulse"
+                                    style={{ color: wsConnected ? 'var(--accent-primary)' : 'var(--text-muted)' }}
+                                />
+                            )}
+                            <span className="truncate font-mono">{statusLine}</span>
+                        </div>
 
-                {/* Footer Actions */}
-                <div className="flex items-center justify-between pt-1">
-                    <div className="flex items-center gap-3 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                        <span className="flex items-center gap-1">
-                            <Radio className="w-3 h-3" style={{ color: wsConnected ? 'var(--accent-success)' : 'var(--text-muted)' }} />
-                            {wsConnected ? 'WS Live' : 'Connecting'}
-                        </span>
-                        <span className="flex items-center gap-1">
-                            <Sparkles className="w-3 h-3" style={{ color: 'var(--accent-purple)' }} />
-                            50 O(1) Indicators
-                        </span>
+                        <button
+                            onClick={() => {
+                                completedRef.current = true;
+                                onSkip?.();
+                            }}
+                            disabled={!wsConnected || !hasMarketData}
+                            className="btn btn-ghost py-1 px-2.5 text-[11px] shrink-0"
+                        >
+                            <span>Skip</span>
+                            <ArrowRight className="w-3 h-3" />
+                        </button>
                     </div>
 
-                    <button
-                        onClick={onSkip}
-                        disabled={!wsConnected || !hasMarketData}
-                        className="btn btn-ghost py-1.5 text-xs"
-                        title="Enter terminal immediately while GPU models finish loading in background"
-                    >
-                        <span>Enter Terminal</span>
-                        <ArrowRight className="w-3.5 h-3.5" />
-                    </button>
+                    {/* Subtle QuantiVision Credit */}
+                    <div className="flex items-center justify-between text-[10px] font-mono pt-1" style={{ color: 'var(--text-muted)' }}>
+                        <span>© {new Date().getFullYear()} QuantiVision</span>
+                        <a
+                            href="https://www.quantivision.ca/"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="hover:underline transition-colors"
+                            style={{ color: 'var(--text-secondary)' }}
+                        >
+                            quantivision.ca ↗
+                        </a>
+                    </div>
                 </div>
             </div>
         </div>

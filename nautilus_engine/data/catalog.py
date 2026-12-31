@@ -12,6 +12,7 @@ Supports:
 from __future__ import annotations
 
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -230,7 +231,9 @@ def fetch_equity_bars(
     # 2. Free Yahoo Finance fallback
     import yfinance as yf
 
-    yf_interval = YFINANCE_INTERVAL_MAP.get(timeframe.lower(), "1d")
+    tf_lower = timeframe.lower()
+    needs_4h_resample = tf_lower == "4h"
+    yf_interval = "60m" if needs_4h_resample else YFINANCE_INTERVAL_MAP.get(tf_lower, "1d")
     # Respect yfinance intraday lookback limits
     effective_days = days
     if yf_interval == "1m":
@@ -238,7 +241,7 @@ def fetch_equity_bars(
     elif yf_interval in ("5m", "15m", "30m"):
         effective_days = min(days, 59)
     elif yf_interval == "60m":
-        effective_days = min(days, 729)
+        effective_days = min(days, 720)
 
     effective_start = max(start_dt, end_dt - timedelta(days=effective_days))
     ticker = yf.Ticker(sym)
@@ -254,7 +257,14 @@ def fetch_equity_bars(
     if isinstance(hist.columns, pd.MultiIndex):
         hist.columns = hist.columns.get_level_values(0)
 
-    return _normalize_ohlcv_df(hist)
+    norm = _normalize_ohlcv_df(hist)
+    if needs_4h_resample:
+        norm = (
+            norm.resample("4h")
+            .agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"})
+            .dropna()
+        )
+    return norm
 
 
 def generate_synthetic_ohlcv(
@@ -419,12 +429,41 @@ class MarketDataCatalog:
     ) -> pd.DataFrame:
         """
         Load OHLCV bars from local Parquet cache or download free real market data.
+        Validates both cache freshness (TTL by timeframe) and date/bar coverage so
+        changing timeframes or lookback days never serves stale or truncated dates.
         """
+        tf_lower = timeframe.lower()
+        ttl_by_tf = {
+            "1m": 90,
+            "5m": 300,
+            "15m": 600,
+            "30m": 900,
+            "1h": 1800,
+            "4h": 3600,
+            "1d": 21600,
+        }
+        max_cache_age = ttl_by_tf.get(tf_lower, 1800)
+
         path = self._parquet_path(asset_class, symbol, timeframe)
         if path.exists() and not refresh:
-            df = pd.read_parquet(path)
-            if len(df) >= min(200, limit):
-                return _normalize_ohlcv_df(df)
+            try:
+                file_age_sec = time.time() - path.stat().st_mtime
+                if file_age_sec <= max_cache_age:
+                    df = _normalize_ohlcv_df(pd.read_parquet(path))
+                    if len(df) >= 20:
+                        span_days = (df.index[-1] - df.index[0]).total_seconds() / 86400.0
+                        if asset_class == AssetClassType.CRYPTO:
+                            # Crypto: cache must satisfy requested bar limit (or date span)
+                            if len(df) >= int(limit * 0.92) or span_days >= max(days - 0.5, 0.5):
+                                return df
+                        else:
+                            # Equities: respect yfinance intraday lookback caps when checking span
+                            cap_days = 7 if tf_lower == "1m" else (55 if tf_lower in ("5m", "15m", "30m") else days)
+                            target_span = max(0.5, min(days, cap_days) * 0.78)
+                            if span_days >= target_span:
+                                return df
+            except Exception as exc:
+                logger.debug("Parquet cache check skipped for %s (%s): %s", symbol, timeframe, exc)
 
         try:
             if asset_class == AssetClassType.CRYPTO:

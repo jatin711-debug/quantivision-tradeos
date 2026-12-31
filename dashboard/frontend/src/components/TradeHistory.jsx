@@ -33,7 +33,7 @@ export const TradeHistory = ({ trades = [], compact = true, limit = 25 }) => {
                         </tr>
                     </thead>
                     <tbody>
-                        {normalized.map((tr) => {
+                        {normalized.map((tr, idx) => {
                             const isLong = tr.side === 'LONG' || tr.side === 'BUY';
                             const isProfit = tr.netPnl >= 0;
                             const timeLabel = String(tr.time).includes('T')
@@ -41,7 +41,7 @@ export const TradeHistory = ({ trades = [], compact = true, limit = 25 }) => {
                                 : String(tr.time).slice(0, 8);
 
                             return (
-                                <tr key={tr.id}>
+                                <tr key={`${tr.id}-${tr.time}-${idx}`}>
                                     <td className="font-mono" style={{ color: 'var(--text-muted)' }}>
                                         {timeLabel || '--:--:--'}
                                     </td>

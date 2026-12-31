@@ -8,6 +8,7 @@ import {
     Settings,
     Sun,
     Moon,
+    Contrast,
     PanelRight,
     PanelRightClose,
     ShieldAlert,
@@ -25,6 +26,7 @@ import {
     setCommandPaletteOpen,
 } from '../../store/uiSlice';
 import { formatSignedCurrency, formatCurrency } from '../ui';
+import { QuantiVisionMark } from '../BrandLogo';
 
 export const Navbar = ({ activeView, onViewChange }) => {
     const dispatch = useDispatch();
@@ -51,20 +53,12 @@ export const Navbar = ({ activeView, onViewChange }) => {
                 <button
                     onClick={() => onViewChange?.('dashboard')}
                     className="flex items-center gap-2 shrink-0 text-left group"
-                    title="Nautilus Terminal"
+                    title="QuantiVision Terminal"
                 >
-                    <div
-                        className="w-7 h-7 rounded-md flex items-center justify-center font-mono font-bold text-xs tracking-tighter"
-                        style={{
-                            background: 'var(--accent-primary)',
-                            color: '#ffffff',
-                        }}
-                    >
-                        NT
-                    </div>
+                    <QuantiVisionMark size={28} />
                     <div className="hidden sm:flex flex-col leading-none">
                         <span className="text-[13px] font-semibold tracking-tight" style={{ color: 'var(--text-primary)' }}>
-                            Nautilus
+                            QuantiVision
                         </span>
                         <span className="text-[9px] font-mono uppercase tracking-[0.14em]" style={{ color: 'var(--text-muted)' }}>
                             Terminal
@@ -190,19 +184,40 @@ export const Navbar = ({ activeView, onViewChange }) => {
                     <span className="hidden sm:inline">{connected ? 'LIVE' : 'OFFLINE'}</span>
                 </div>
 
-                {/* Theme Toggle */}
+                {/* Theme Cycle: Black (Noir) -> Slate Dark -> Light */}
                 <button
                     onClick={() => dispatch(toggleTheme())}
                     className="btn btn-icon btn-ghost"
-                    title={`Switch to ${theme === 'dark' ? 'Light' : 'Dark'} mode`}
+                    title={
+                        theme === 'black'
+                            ? 'Theme: Black & Silver (click for Slate Dark)'
+                            : theme === 'dark'
+                                ? 'Theme: Slate Dark (click for Light)'
+                                : 'Theme: Light (click for Black & Silver)'
+                    }
                 >
-                    {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+                    {theme === 'black' ? (
+                        <Contrast className="w-3.5 h-3.5" />
+                    ) : theme === 'dark' ? (
+                        <Moon className="w-3.5 h-3.5" />
+                    ) : (
+                        <Sun className="w-3.5 h-3.5" />
+                    )}
                 </button>
 
                 {/* Settings Shortcut */}
                 <button
                     onClick={() => onViewChange?.('settings')}
-                    className={`btn btn-icon btn-ghost ${activeView === 'settings' ? 'text-blue-400' : ''}`}
+                    className="btn btn-icon btn-ghost"
+                    style={
+                        activeView === 'settings'
+                            ? {
+                                  background: 'var(--bg-active)',
+                                  color: 'var(--accent-primary)',
+                                  borderColor: 'var(--accent-primary-border)',
+                              }
+                            : undefined
+                    }
                     title="Brokers & Settings"
                 >
                     <Settings className="w-3.5 h-3.5" />
@@ -217,7 +232,7 @@ export const Navbar = ({ activeView, onViewChange }) => {
                             ? {
                                   background: 'var(--bg-active)',
                                   color: 'var(--accent-primary)',
-                                  borderColor: 'rgba(59, 130, 246, 0.3)',
+                                  borderColor: 'var(--accent-primary-border)',
                               }
                             : undefined
                     }

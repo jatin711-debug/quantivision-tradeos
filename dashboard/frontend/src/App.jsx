@@ -3,9 +3,9 @@
  * Flexible multi-view institutional workspace with collapsible inspector & blotter.
  */
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, lazy, Suspense } from 'react';
 import { useSelector, useDispatch } from 'react-redux';
-import { Activity, ChevronDown, ChevronUp, Columns2, Layers, History, Cpu } from 'lucide-react';
+import { Activity, ChevronDown, ChevronUp, Columns2, Layers, History, Cpu, Loader2 } from 'lucide-react';
 import { useWebSocket } from './hooks/useWebSocket';
 
 import {
@@ -44,12 +44,19 @@ import { WatchlistWidget } from './components/widgets/WatchlistWidget';
 import { AnalyticsWidget } from './components/widgets/AnalyticsWidget';
 import { RiskKillSwitchWidget } from './components/widgets/RiskKillSwitchWidget';
 
-import { BacktestLabView } from './components/BacktestLabView';
-import { MarketsView } from './components/views/MarketsView';
-import { PositionsView } from './components/views/PositionsView';
-import { BlotterView } from './components/views/BlotterView';
-import { AnalyticsView } from './components/views/AnalyticsView';
-import { SettingsView } from './components/views/SettingsView';
+const BacktestLabView = lazy(() => import('./components/BacktestLabView').then((m) => ({ default: m.BacktestLabView })));
+const MarketsView = lazy(() => import('./components/views/MarketsView').then((m) => ({ default: m.MarketsView })));
+const PositionsView = lazy(() => import('./components/views/PositionsView').then((m) => ({ default: m.PositionsView })));
+const BlotterView = lazy(() => import('./components/views/BlotterView').then((m) => ({ default: m.BlotterView })));
+const AnalyticsView = lazy(() => import('./components/views/AnalyticsView').then((m) => ({ default: m.AnalyticsView })));
+const SettingsView = lazy(() => import('./components/views/SettingsView').then((m) => ({ default: m.SettingsView })));
+
+const ViewFallback = () => (
+    <div className="h-full flex items-center justify-center gap-2 text-xs" style={{ color: 'var(--text-muted)' }}>
+        <Loader2 className="w-4 h-4 animate-spin" />
+        <span>Loading view...</span>
+    </div>
+);
 
 const WS_URLS = {
     crypto: 'ws://localhost:8000/ws/crypto',
@@ -139,7 +146,7 @@ function App() {
                         <Activity className="w-6 h-6 animate-pulse" />
                     </div>
                     <div>
-                        <h2 className="text-base font-semibold">NautilusTrader Hybrid Engine</h2>
+                        <h2 className="text-base font-semibold">QuantiVision Terminal</h2>
                         <p className="text-xs mt-1" style={{ color: 'var(--text-muted)' }}>
                             Connecting to {marketType === 'stocks' ? 'US Equities' : 'Crypto'} stream on localhost:8000...
                         </p>
@@ -163,22 +170,24 @@ function App() {
     const renderMainContent = () => {
         switch (activeView) {
             case 'backtest':
-                return <BacktestLabView />;
+                return <Suspense fallback={<ViewFallback />}><BacktestLabView /></Suspense>;
             case 'watchlist':
                 return (
-                    <MarketsView
-                        sendMessage={sendMessage}
-                        onOpenChart={() => setActiveView('dashboard')}
-                    />
+                    <Suspense fallback={<ViewFallback />}>
+                        <MarketsView
+                            sendMessage={sendMessage}
+                            onOpenChart={() => setActiveView('dashboard')}
+                        />
+                    </Suspense>
                 );
             case 'positions':
-                return <PositionsView sendMessage={sendMessage} />;
+                return <Suspense fallback={<ViewFallback />}><PositionsView sendMessage={sendMessage} /></Suspense>;
             case 'history':
-                return <BlotterView />;
+                return <Suspense fallback={<ViewFallback />}><BlotterView /></Suspense>;
             case 'analytics':
-                return <AnalyticsView />;
+                return <Suspense fallback={<ViewFallback />}><AnalyticsView /></Suspense>;
             case 'settings':
-                return <SettingsView sendMessage={sendMessage} />;
+                return <Suspense fallback={<ViewFallback />}><SettingsView sendMessage={sendMessage} /></Suspense>;
             case 'dashboard':
             default:
                 return (

@@ -15,4 +15,16 @@ export default defineConfig({
             },
         },
     },
+    build: {
+        rollupOptions: {
+            output: {
+                manualChunks: {
+                    'vendor-react': ['react', 'react-dom', 'react-redux', '@reduxjs/toolkit'],
+                    'vendor-charts': ['lightweight-charts'],
+                    'vendor-recharts': ['recharts'],
+                    'vendor-icons': ['lucide-react'],
+                },
+            },
+        },
+    },
 })
