@@ -2,7 +2,9 @@
 
 This Rust terminal client uses [Ratatui 0.30.2](https://ratatui.rs/) and the QuantiVision dashboard API — plus a native Rust WebSocket L2 orderbook stream for crypto pairs. You can keep the React web terminal open alongside it; navigation, overlays, alerts, themes, and ticker selection stay local to each terminal.
 
-![The AAPL demo on the Desk, with candlesticks, EMA overlays, forecast bands, positions and risk limits](docs/desk.png)
+![The AAPL demo on the Desk, with candlesticks, EMA overlays, entry/stop lines, forecast bands, positions and risk limits](docs/desk.png)
+
+![The Paper Automation view with per-symbol next-check countdown, rule-by-rule checks and decision history](docs/auto.png)
 
 ## Start here
 
@@ -46,7 +48,7 @@ By default the terminal is **strictly read-only** (`READ ONLY` badge in the head
 cargo run --locked --release -- --trade
 ```
 
-When `--trade` is active, the header displays `ARMED·TRADE`, and every order (`b` Buy/Long, `s` Short, `x` Close, `K` Kill Switch, or `/buy`, `/short`, `/close`, `/kill`) requires **2-step confirmation** (`Y` / `Enter` to confirm, `N` / `Esc` to cancel). Press `E` or run `/exec local|alpaca` to switch between Local Sim and Alpaca Paper.
+When `--trade` is active, the header displays `ARMED·TRADE`, and every order (`b` Buy/Long, `s` Short, `x` Close, `K` Kill Switch, or `/buy`, `/short`, `/close`, `/kill`) and local paper automation change (`Space`, `/auto on|off|tf|filter|risk`) requires **2-step confirmation** (`Y` / `Enter` to confirm, `N` / `Esc` to cancel). Press `E` or run `/exec local|alpaca` to switch manual order routing between Local Sim and Alpaca Paper. Paper automation settings always apply only to the server's local simulator — never to a broker.
 
 ## Views & Features
 
@@ -56,13 +58,14 @@ When `--trade` is active, the header displays `ARMED·TRADE`, and every order (`
 - **4 · Backtest**: Single-asset (`adaptive`, `carry_trend`, `ml_walkforward`) and **Multi-Asset Portfolio Backtest Lab** (`portfolio`, `portfolio_ml`) with walk-forward OOS folds, Rank IC, maker/taker fill breakdown, and per-symbol P&L attribution bars.
 - **5 · Alpaca**: Broker account inspector (equity, cash, day P&L, buying power, open positions, and open orders).
 - **6 · GPU**: Live hardware & VRAM telemetry from `GET /api/boot/status` showing CUDA device, VRAM utilization meter, Chronos-3 Base & TimesFM 3.0 GPU residency, and market feed progress.
-- **Mouse, Alerts & Themes**: Full mouse support (click tabs, click watchlist/markets rows, scroll-wheel zoom), price & RSI alerts with terminal bell (`/alert btc > 52000`, `/alert rsi < 30`), 3 color themes (**Noir** Black & Silver default, **Slate**, **Amber**), and persisted user preferences (`config.json`).
+- **7 · Auto**: Paper Automation & Strategy Monitor showing per-symbol state, next candle-close countdown, rule-by-rule check results, session decision history, and (with `--trade`) confirmed pause/resume, regime filter, signal timeframe, and risk-per-trade controls.
+- **Incremental WebSockets, Mouse, Alerts & Themes**: Delta-encoded `/ws/{market}?stream=delta` updates for lower bandwidth, full mouse support (click tabs, click watchlist/markets rows, scroll-wheel zoom), price & RSI alerts with terminal bell (`/alert btc > 52000`, `/alert rsi < 30`), 3 color themes (**Noir** Black & Silver default, **Slate**, **Amber**), and persisted interactive preferences (`config.json`).
 
 ## Keyboard
 
 | Key | Action |
 | --- | --- |
-| `1`–`6` or `F1`–`F6` | Desk, Markets, Depth L2, Backtest, Alpaca, GPU |
+| `1`–`7` or `F1`–`F7` | Desk, Markets, Depth L2, Backtest, Alpaca, GPU, Auto |
 | `Tab` / `Shift+Tab` | Next or previous view |
 | `↑` / `↓` or `k` / `j` | Select a watchlist symbol or scroll tables |
 | `Mouse click` / `Scroll` | Click header tabs or watchlist/markets rows · scroll to zoom |
@@ -84,6 +87,7 @@ When `--trade` is active, the header displays `ARMED·TRADE`, and every order (`
 | `f` | Request a 24-bar AI forecast or hide the current one |
 | `a` / `P` | Cycle backtest strategies / toggle Multi-Asset Portfolio mode |
 | `r` | Reload history, reconnect L2/feed, or refresh Alpaca / GPU telemetry |
+| `Space` | Pause or resume local paper automation on the Auto view (requires `--trade`) |
 | `b` / `s` / `x` / `K` / `E` | Buy / Short / Close / Kill Switch / Exec target (requires `--trade`) |
 | `/`, `:` or `Ctrl+K` | Open the command line |
 | `?` / `Esc` | Show help or dismiss a panel and reset the chart |
@@ -109,8 +113,10 @@ In the command line use `Tab` for completion, `↑` and `↓` for session histor
 | `fc fomc volatility` / `fc off` | Pass a scenario note or hide projections |
 | `backtest btc 90d adaptive` | Run a single-asset backtest (`adaptive`, `carry`, `ml`, `portfolio`, `portfolio_ml`) |
 | `portfolio 90d` / `portfolio 90d ml` | Run a multi-asset cross-sectional portfolio backtest |
+| `auto` / `auto on\|off` | Open the Auto view or pause/resume local paper entries (`--trade`) |
+| `auto tf 5m` / `auto filter trend` / `auto risk 0.25` | Configure local paper signal candle, regime filter, or risk % (`--trade`, while paused) |
 | `buy`, `short`, `close`, `kill`, `reset-kill` | Execution & kill switch with 2-step confirmation (only with `--trade`) |
-| `desk`, `markets`, `depth`, `backtest`, `alpaca`, `gpu` | Switch views |
+| `desk`, `markets`, `depth`, `backtest`, `alpaca`, `gpu`, `auto` | Switch views |
 | `risk` / `ledger` | Inspect local risk limits or full positions & closed trades |
 
 ## Plain-text snapshots

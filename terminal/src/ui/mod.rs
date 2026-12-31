@@ -1,3 +1,4 @@
+mod automation;
 mod chart;
 mod desk;
 mod views;
@@ -233,16 +234,8 @@ fn header(f: &mut Frame, p: Palette, a: Rect, app: &App) {
         ("○ SYNC", p.sub)
     };
     let width = a.width;
-    let mut nav = vec![Span::styled(
-        if width < 92 { " QV " } else { " QUANTIVISION " },
-        Style::new().fg(p.white).bold(),
-    )];
-    let names: [&str; 6] = if width < 78 {
-        ["Dsk", "Mkt", "L2", "Lab", "Alp", "GPU"]
-    } else {
-        ["Desk", "Markets", "Depth", "Backtest", "Alpaca", "GPU"]
-    };
-    let bracketed = width >= 108;
+    let (brand, names, bracketed) = crate::app::navigation(width);
+    let mut nav = vec![Span::styled(brand, Style::new().fg(p.white).bold())];
     for (i, name) in names.iter().enumerate() {
         let active = i == app.view as usize;
         let marker = if active { "▸" } else { " " };
@@ -262,7 +255,7 @@ fn header(f: &mut Frame, p: Palette, a: Rect, app: &App) {
         .set_style(Rect { height: 1, ..a }, Style::new().bg(p.strip));
     line(f, a, 0, Line::from(nav));
 
-    let vram_chip = if width >= 134
+    let vram_chip = if width >= 140
         && let Load::Ready(boot) = &app.boot
         && boot.gpu.vram_total_mb > 0.0
     {
@@ -285,6 +278,10 @@ fn header(f: &mut Frame, p: Palette, a: Rect, app: &App) {
     };
     right(f, a, 0, &tag, Style::new().fg(tag_color).bold());
 
+    if app.view == View::Automation {
+        automation::header(f, p, a, app);
+        return;
+    }
     if app.view == View::Alpaca {
         let mode = match &app.broker {
             Load::Ready(b) if b.connected => b.mode.to_ascii_uppercase(),
@@ -413,7 +410,7 @@ fn header(f: &mut Frame, p: Palette, a: Rect, app: &App) {
         }
         if s.kill_switch_active {
             bar.push(" HALTED ".fg(p.bg).bg(p.red).bold());
-        } else if width >= 112 {
+        } else if width >= 112 && !feed_is_stale(app) {
             bar.push(if s.auto_trade_enabled {
                 "│ AUTO ON ".fg(p.gold)
             } else {
@@ -513,6 +510,18 @@ fn status(app: &App, p: Palette) -> (String, Color) {
             );
         }
     }
+    if app.view == View::Automation {
+        return (
+            if app.demo {
+                "DEMO · sample decisions · controls disabled".into()
+            } else if app.trade_enabled {
+                "/auto on|off   /auto tf 5m   /auto filter trend   /auto risk 0.25".into()
+            } else {
+                "Read only · --trade unlocks local paper settings and pause".into()
+            },
+            p.sub,
+        );
+    }
     let ticker = match app.key.market {
         Market::Crypto => "btc",
         Market::Stocks => "aapl",
@@ -590,6 +599,11 @@ fn footer(f: &mut Frame, p: Palette, a: Rect, app: &App) {
         View::Backtest => " t TF  d Days  a Strategy  P Port  Enter Run",
         View::Alpaca => " ↑↓ Scroll    r Refresh account    w Theme",
         View::Gpu => " r Refresh GPU & VRAM telemetry    w Theme",
+        View::Automation if a.width >= 106 && app.trade_enabled && !app.demo => {
+            " ↑↓ Select   m Market   Enter Desk   PgUp/Dn History   Space Pause/Resume"
+        }
+        View::Automation if a.width >= 90 => " ↑↓ Select   m Market   Enter Desk   PgUp/Dn History",
+        View::Automation => " ↑↓ Select  m Mkt  Enter Desk  PgUp/Dn",
     };
     let end = " / Cmd  ? Help  q Quit ";
     line(
@@ -664,6 +678,15 @@ fn overlay(f: &mut Frame, p: Palette, app: &App, layer: &Overlay) {
         }
         Overlay::ConfirmTrade(action) => {
             let (headline, detail, target) = match action {
+                TradeAction::Automation { market, change } => (
+                    change.to_string().to_uppercase(),
+                    format!("LOCAL SIM · all {} symbols", market.name().to_uppercase()),
+                    if matches!(change, PaperChange::Entries(false)) {
+                        "Open positions keep their protective exits"
+                    } else {
+                        "Saved on this server · no broker orders"
+                    },
+                ),
                 TradeAction::Open {
                     market,
                     symbol,
@@ -701,7 +724,11 @@ fn overlay(f: &mut Frame, p: Palette, app: &App, layer: &Overlay) {
                         "RESET KILL SWITCH".into()
                     },
                     format!("Market: {}", market.name().to_uppercase()),
-                    "Halts / resumes automated trading on backend",
+                    if *trigger {
+                        "Closes all local positions and halts entries"
+                    } else {
+                        "Clears halt · local auto entries stay paused"
+                    },
                 ),
             };
             line(f, inner, 1, headline.fg(p.red).bold());
@@ -720,8 +747,8 @@ fn overlay(f: &mut Frame, p: Palette, app: &App, layer: &Overlay) {
         Overlay::Help => {
             for (i, (key, description)) in [
                 (
-                    "1–6 / F1–F6",
-                    "Desk, Markets, Depth L2, Backtest, Alpaca, GPU",
+                    "1–7 / F1–F7",
+                    "Desk, Markets, Depth, Backtest, Alpaca, GPU, Auto",
                 ),
                 (
                     "↑↓  j/k  m  Mouse",
@@ -761,6 +788,10 @@ fn overlay(f: &mut Frame, p: Palette, app: &App, layer: &Overlay) {
                     "Positions & closed trades · local risk limits",
                 ),
                 ("/  :  Ctrl+K", "Command bar · Tab completes · ↑↓ history"),
+                (
+                    "/auto  /auto off",
+                    "Decision monitor · pause local entries with --trade",
+                ),
                 (
                     "/portfolio 90d ml",
                     "Multi-asset walk-forward portfolio backtest",
@@ -819,6 +850,7 @@ pub fn render(f: &mut Frame, app: &App) {
         View::Backtest => views::backtest(f, p, content, app),
         View::Alpaca => views::alpaca(f, p, content, app),
         View::Gpu => views::gpu(f, p, content, app),
+        View::Automation => automation::draw(f, p, content, app),
     }
     footer(f, p, Rect::new(a.x, a.bottom() - 2, a.width, 2), app);
     if let Some(layer) = &app.overlay {

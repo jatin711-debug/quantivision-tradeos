@@ -59,107 +59,72 @@ class AdaptiveRegimeStrategy(InstitutionalStrategyBase):
         self.cfg = config
 
     def evaluate_signal(self, snap: FeatureSnapshot) -> SignalDecision:
-        regime = snap.regime
+        return evaluate_adaptive(snap, self.cfg)
 
-        # ------------------------------------------------------------------
-        # 1. Bullish Trend Continuation / Pullback-Resumption
-        # ------------------------------------------------------------------
-        if regime == MarketRegime.TRENDING_UP:
-            ema_aligned = snap.ema_9 > snap.ema_21 > snap.ema_50 and snap.close > snap.ema_200
-            momentum_ok = snap.macd_hist > 0 and snap.dm_spread > 0.12
-            not_overextended = 45.0 <= snap.rsi_14 <= 70.0 and snap.bb_pos < 0.90
-            volume_ok = snap.volume_zscore_20 > -0.3
 
-            if ema_aligned and momentum_ok and not_overextended and volume_ok and snap.bar_imbalance > 0.15:
-                conf = min(0.95, 0.55 + 0.40 * snap.efficiency_ratio + 0.15 * max(0.0, snap.dm_spread))
-                return SignalDecision(
-                    direction=1,
-                    confidence=conf,
-                    stop_atr_mult=self.cfg.trend_stop_atr,
-                    tp_atr_mult=self.cfg.trend_tp_atr,
-                    reason="TREND_LONG: Macro EMA200 + ribbon + MACD + DM+",
-                    size_scale=1.0,
-                )
+def evaluate_adaptive(
+    snap: FeatureSnapshot, cfg: AdaptiveRegimeConfig, checks: Optional[dict[str, bool]] = None,
+) -> SignalDecision:
+    """Use the same predicates for live decisions, backtests and the paper monitor."""
+    regime = snap.regime
+    hold = SignalDecision(direction=0, confidence=0.0, stop_atr_mult=2.0, tp_atr_mult=3.0)
 
-        # ------------------------------------------------------------------
-        # 2. Bearish Trend Continuation
-        # ------------------------------------------------------------------
-        elif regime == MarketRegime.TRENDING_DOWN:
-            ema_aligned = snap.ema_9 < snap.ema_21 < snap.ema_50 and snap.close < snap.ema_200
-            momentum_ok = snap.macd_hist < 0 and snap.dm_spread < -0.12
-            not_overextended = 30.0 <= snap.rsi_14 <= 55.0 and snap.bb_pos > 0.10
-            volume_ok = snap.volume_zscore_20 > -0.3
+    def passed(criteria: dict[str, bool]) -> bool:
+        if checks is not None:
+            checks.update({name: bool(ok) for name, ok in criteria.items()})
+        return all(criteria.values())
 
-            if ema_aligned and momentum_ok and not_overextended and volume_ok and snap.bar_imbalance < -0.15:
-                conf = min(0.95, 0.55 + 0.40 * snap.efficiency_ratio + 0.15 * max(0.0, -snap.dm_spread))
-                return SignalDecision(
-                    direction=-1,
-                    confidence=conf,
-                    stop_atr_mult=self.cfg.trend_stop_atr,
-                    tp_atr_mult=self.cfg.trend_tp_atr,
-                    reason="TREND_SHORT: Macro EMA200 + ribbon + MACD + DM-",
-                    size_scale=1.0,
-                )
+    if regime in (MarketRegime.TRENDING_UP, MarketRegime.TRENDING_DOWN):
+        up = regime == MarketRegime.TRENDING_UP
+        side = 1 if up else -1
+        if passed({
+            "EMA 9/21/50 aligned": (snap.ema_9 > snap.ema_21 > snap.ema_50 if up
+                                    else snap.ema_9 < snap.ema_21 < snap.ema_50),
+            "Above EMA 200" if up else "Below EMA 200": (snap.close - snap.ema_200) * side > 0,
+            "MACD momentum": snap.macd_hist * side > 0,
+            "Directional spread": snap.dm_spread * side > 0.12,
+            "RSI 45–70" if up else "RSI 30–55": (45 <= snap.rsi_14 <= 70 if up else 30 <= snap.rsi_14 <= 55),
+            "Inside band limit": snap.bb_pos < 0.90 if up else snap.bb_pos > 0.10,
+            "Volume z > -0.3": snap.volume_zscore_20 > -0.3,
+            "Candle imbalance": snap.bar_imbalance * side > 0.15,
+        }):
+            confidence = min(0.95, 0.55 + 0.40 * snap.efficiency_ratio + 0.15 * max(0.0, side * snap.dm_spread))
+            reason = ("TREND_LONG: Macro EMA200 + ribbon + MACD + DM+" if up
+                      else "TREND_SHORT: Macro EMA200 + ribbon + MACD + DM-")
+            return SignalDecision(side, confidence, cfg.trend_stop_atr, cfg.trend_tp_atr, reason)
 
-        # ------------------------------------------------------------------
-        # 3. Ranging Regime: Mean Reversion & Squeeze Breakout
-        # ------------------------------------------------------------------
-        elif regime == MarketRegime.RANGING:
-            # Oversold bounce with bullish bar reversal / lower wick rejection
-            if (
-                snap.bb_pos <= self.cfg.mr_bb_low
-                and snap.rsi_14 <= self.cfg.mr_rsi_oversold
-                and (snap.bar_imbalance > 0.05 or snap.lower_wick_ratio > 0.35)
-                and snap.close >= snap.ema_200 * 0.96
-            ):
-                conf = min(0.90, 0.60 + (self.cfg.mr_rsi_oversold - snap.rsi_14) / 40.0)
-                return SignalDecision(
-                    direction=1,
-                    confidence=conf,
-                    stop_atr_mult=self.cfg.mr_stop_atr,
-                    tp_atr_mult=self.cfg.mr_tp_atr,
-                    reason="RANGE_MR_LONG: BB/RSI oversold + rejection",
-                    size_scale=0.80,
-                )
+    elif regime == MarketRegime.RANGING:
+        # The default low and high bands are disjoint. Explain the nearer
+        # setup, while still allowing either configured trigger.
+        long = {
+            f"Lower band ≤ {cfg.mr_bb_low:g}": snap.bb_pos <= cfg.mr_bb_low,
+            f"RSI ≤ {cfg.mr_rsi_oversold:g}": snap.rsi_14 <= cfg.mr_rsi_oversold,
+            "Bullish rejection": snap.bar_imbalance > 0.05 or snap.lower_wick_ratio > 0.35,
+            "Near EMA 200": snap.close >= snap.ema_200 * 0.96,
+        }
+        short = {
+            f"Upper band ≥ {cfg.mr_bb_high:g}": snap.bb_pos >= cfg.mr_bb_high,
+            f"RSI ≥ {cfg.mr_rsi_overbought:g}": snap.rsi_14 >= cfg.mr_rsi_overbought,
+            "Bearish rejection": snap.bar_imbalance < -0.05 or snap.upper_wick_ratio > 0.35,
+            "Near EMA 200": snap.close <= snap.ema_200 * 1.04,
+        }
+        bullish = all(long.values()) or (not all(short.values()) and snap.bb_pos <= 0.5)
+        if passed(long if bullish else short):
+            distance = cfg.mr_rsi_oversold - snap.rsi_14 if bullish else snap.rsi_14 - cfg.mr_rsi_overbought
+            reason = ("RANGE_MR_LONG: BB/RSI oversold + rejection" if bullish
+                      else "RANGE_MR_SHORT: BB/RSI overbought + rejection")
+            return SignalDecision(1 if bullish else -1, min(0.90, 0.60 + distance / 40.0),
+                                  cfg.mr_stop_atr, cfg.mr_tp_atr, reason, 0.80)
 
-            # Overbought fade with bearish bar reversal / upper wick rejection
-            if (
-                snap.bb_pos >= self.cfg.mr_bb_high
-                and snap.rsi_14 >= self.cfg.mr_rsi_overbought
-                and (snap.bar_imbalance < -0.05 or snap.upper_wick_ratio > 0.35)
-                and snap.close <= snap.ema_200 * 1.04
-            ):
-                conf = min(0.90, 0.60 + (snap.rsi_14 - self.cfg.mr_rsi_overbought) / 40.0)
-                return SignalDecision(
-                    direction=-1,
-                    confidence=conf,
-                    stop_atr_mult=self.cfg.mr_stop_atr,
-                    tp_atr_mult=self.cfg.mr_tp_atr,
-                    reason="RANGE_MR_SHORT: BB/RSI overbought + rejection",
-                    size_scale=0.80,
-                )
-
-        # ------------------------------------------------------------------
-        # 4. High Volatility Regime: Strict Breakout Only, Half Size
-        # ------------------------------------------------------------------
-        elif regime == MarketRegime.HIGH_VOL:
-            if snap.dc_pos > 0.95 and snap.ema_9 > snap.ema_21 and snap.bar_imbalance > 0.30 and snap.volume_zscore_20 > 0.8:
-                return SignalDecision(
-                    direction=1,
-                    confidence=0.72,
-                    stop_atr_mult=2.4,
-                    tp_atr_mult=4.8,
-                    reason="HIGH_VOL_BREAKOUT_LONG",
-                    size_scale=self.cfg.high_vol_size_scale,
-                )
-            if snap.dc_pos < 0.05 and snap.ema_9 < snap.ema_21 and snap.bar_imbalance < -0.30 and snap.volume_zscore_20 > 0.8:
-                return SignalDecision(
-                    direction=-1,
-                    confidence=0.72,
-                    stop_atr_mult=2.4,
-                    tp_atr_mult=4.8,
-                    reason="HIGH_VOL_BREAKOUT_SHORT",
-                    size_scale=self.cfg.high_vol_size_scale,
-                )
-
-        return SignalDecision(direction=0, confidence=0.0, stop_atr_mult=2.0, tp_atr_mult=3.0)
+    elif regime == MarketRegime.HIGH_VOL:
+        up = snap.dc_pos >= 0.5
+        side = 1 if up else -1
+        if passed({
+            "Donchian breakout": snap.dc_pos > 0.95 if up else snap.dc_pos < 0.05,
+            "EMA 9/21 aligned": (snap.ema_9 - snap.ema_21) * side > 0,
+            "Candle imbalance": snap.bar_imbalance * side > 0.30,
+            "Volume z > 0.8": snap.volume_zscore_20 > 0.8,
+        }):
+            reason = "HIGH_VOL_BREAKOUT_LONG" if up else "HIGH_VOL_BREAKOUT_SHORT"
+            return SignalDecision(side, 0.72, 2.4, 4.8, reason, cfg.high_vol_size_scale)
+    return hold

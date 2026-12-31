@@ -102,7 +102,7 @@ export const RiskKillSwitchWidget = ({ sendMessage }) => {
                 {killActive ? (
                     <button onClick={handleResetKill} className="btn btn-success w-full py-1.5 text-xs">
                         <RotateCcw className="w-3.5 h-3.5" />
-                        Reset &amp; Resume Trading
+                        Reset halt · keep entries paused
                     </button>
                 ) : (
                     <button

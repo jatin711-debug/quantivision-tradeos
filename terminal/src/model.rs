@@ -477,6 +477,10 @@ pub struct History {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct Quote {
+    #[serde(default)]
+    pub candles_delta: bool,
+    #[serde(default)]
+    pub automation: Option<DecisionState>,
     pub price: f64,
     pub change_pct: f64,
     pub candles: Vec<Candle>,
@@ -516,9 +520,15 @@ pub struct Position {
     pub unrealized_pnl: f64,
     pub stop_loss: f64,
     pub take_profit: f64,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub bars_held: u32,
+    #[serde(default)]
+    pub entry_time: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct Trade {
     pub symbol: String,
     pub side: String,
@@ -528,6 +538,45 @@ pub struct Trade {
     pub entry_price: f64,
     pub exit_price: f64,
     pub fees: f64,
+    pub reason: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub entry_time: String,
+    #[serde(default)]
+    pub entry_reason: String,
+    #[serde(default)]
+    pub bars_held: u32,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Automation {
+    pub strategy: String,
+    pub timeframe: String,
+    pub native_timeframe: String,
+    pub risk_pct: f64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DecisionState {
+    pub status: String,
+    pub reason: String,
+    pub last_evaluation: Option<i64>,
+    pub next_evaluation: Option<i64>,
+    pub regime: String,
+    pub checks: BTreeMap<String, bool>,
+    pub bars: u32,
+    pub warmup: u32,
+    pub cooldown: u32,
+    pub stale: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DecisionEvent {
+    pub symbol: String,
+    pub at: i64,
+    pub status: String,
     pub reason: String,
 }
 
@@ -545,10 +594,56 @@ pub struct Snapshot {
     pub kill_switch_reason: String,
     pub auto_trade_enabled: bool,
     pub coins: BTreeMap<String, Quote>,
+    #[serde(default)]
     pub trades: Vec<Trade>,
+    #[serde(default)]
+    pub decisions: Vec<DecisionEvent>,
+    #[serde(default)]
+    pub automation: Option<Automation>,
+    #[serde(default)]
+    pub server_time: i64,
+    #[serde(default)]
+    pub delta: bool,
+    #[serde(default)]
+    pub keep_trades: bool,
+    #[serde(default)]
+    pub keep_decisions: bool,
+    #[serde(default)]
+    pub removed_symbols: Vec<String>,
 }
 
 impl Snapshot {
+    /// Consume the previous snapshot to reuse each existing history buffer.
+    /// A confirmed close can replace a partial at the same timestamp.
+    pub fn merge_delta(&mut self, mut previous: Snapshot) {
+        for symbol in self.removed_symbols.drain(..) {
+            previous.coins.remove(&symbol);
+        }
+        for (symbol, mut quote) in std::mem::take(&mut self.coins) {
+            if quote.candles_delta
+                && let Some(old) = previous.coins.get_mut(&symbol)
+            {
+                let mut bars = std::mem::take(&mut old.candles);
+                if let Some(first) = quote.candles.first() {
+                    bars.truncate(bars.partition_point(|bar| bar.timestamp < first.timestamp));
+                    bars.append(&mut quote.candles);
+                    bars.drain(..bars.len().saturating_sub(1500));
+                }
+                quote.candles = bars;
+                quote.candles_delta = false;
+            }
+            previous.coins.insert(symbol, quote);
+        }
+        self.coins = previous.coins;
+        if self.keep_trades {
+            self.trades = previous.trades;
+        }
+        if self.keep_decisions {
+            self.decisions = previous.decisions;
+        }
+        self.delta = false;
+    }
+
     pub fn position_count(&self) -> usize {
         self.coins.values().map(|q| q.positions.len()).sum()
     }
@@ -889,6 +984,10 @@ impl AlertRule {
 /// Pending Trade / Risk Action requiring 2-step confirmation (opt-in `--trade` mode only)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TradeAction {
+    Automation {
+        market: Market,
+        change: PaperChange,
+    },
     Open {
         market: Market,
         symbol: String,
@@ -904,6 +1003,26 @@ pub enum TradeAction {
         market: Market,
         trigger: bool,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaperChange {
+    Entries(bool),
+    Filter(String),
+    Interval(String),
+    RiskBps(u16),
+}
+
+impl std::fmt::Display for PaperChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Entries(true) => write!(f, "Enable automatic entries"),
+            Self::Entries(false) => write!(f, "Pause automatic entries"),
+            Self::Filter(mode) => write!(f, "Set strategy filter to {mode}"),
+            Self::Interval(tf) => write!(f, "Set signal timeframe to {tf}"),
+            Self::RiskBps(bps) => write!(f, "Set risk per trade to {:.2}%", f64::from(*bps) / 100.),
+        }
+    }
 }
 
 /// Persisted lightweight user preferences (stored as JSON, zero extra dependencies)

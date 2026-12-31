@@ -49,6 +49,7 @@ const MarketsView = lazy(() => import('./components/views/MarketsView').then((m)
 const PositionsView = lazy(() => import('./components/views/PositionsView').then((m) => ({ default: m.PositionsView })));
 const BlotterView = lazy(() => import('./components/views/BlotterView').then((m) => ({ default: m.BlotterView })));
 const AnalyticsView = lazy(() => import('./components/views/AnalyticsView').then((m) => ({ default: m.AnalyticsView })));
+const AutomationView = lazy(() => import('./components/views/AutomationView'));
 const SettingsView = lazy(() => import('./components/views/SettingsView').then((m) => ({ default: m.SettingsView })));
 
 const ViewFallback = () => (
@@ -186,8 +187,10 @@ function App() {
                 return <Suspense fallback={<ViewFallback />}><BlotterView /></Suspense>;
             case 'analytics':
                 return <Suspense fallback={<ViewFallback />}><AnalyticsView /></Suspense>;
+            case 'automation':
+                return <Suspense fallback={<ViewFallback />}><AutomationView key={marketType} onViewChange={setActiveView} /></Suspense>;
             case 'settings':
-                return <Suspense fallback={<ViewFallback />}><SettingsView sendMessage={sendMessage} /></Suspense>;
+                return <Suspense fallback={<ViewFallback />}><SettingsView onViewChange={setActiveView} /></Suspense>;
             case 'dashboard':
             default:
                 return (

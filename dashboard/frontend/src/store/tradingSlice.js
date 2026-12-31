@@ -32,12 +32,14 @@ const initialState = {
     maxDailyLossLimitPct: 3,
     killSwitchActive: false,
     killSwitchReason: '',
-    autoTradeEnabled: true,
+    autoTradeEnabled: null,
+    automation: null,
+    decisions: [],
+    serverTime: null,
     equityCurve: [],
 
     tradesInWindow: 0,
-    canTrade: true,
-    nextTradeIn: 0,
+    canTrade: false,
 
     activeSymbol: 'BTCUSDT',
     coins: {},
@@ -50,18 +52,46 @@ const tradingSlice = createSlice({
     reducers: {
         setConnected: (state, action) => {
             state.connected = action.payload;
+            if (!action.payload) {
+                state.autoTradeEnabled = null;
+                state.automation = null;
+                state.canTrade = false;
+                state.lastUpdate = null;
+            }
         },
 
         updateFromWebSocket: (state, action) => {
             const data = action.payload;
-            if (!data) return;
+            if (!data || (data.market_type && data.market_type !== state.marketType)) return;
+            if (data.delta && !state.lastUpdate) return;
 
             state.lastUpdate = data.timestamp;
             state.connected = Boolean(data.connected);
             state.engineName = data.engine || state.engineName;
 
-            const nextCoins = data.coins || data.stocks || {};
-            state.coins = nextCoins;
+            const incoming = data.coins || data.stocks || {};
+            if (data.delta) {
+                for (const symbol of data.removed_symbols || []) delete state.coins[symbol];
+                for (const [symbol, quote] of Object.entries(incoming)) {
+                    if (quote.candles_delta && state.coins[symbol]) {
+                        const existing = state.coins[symbol].candles;
+                        // Deltas include the final replacement of a forming
+                        // candle, even if the next one is already underway.
+                        if (quote.candles.length) {
+                            const first = quote.candles[0].timestamp;
+                            while (existing.length && existing.at(-1).timestamp >= first) existing.pop();
+                            existing.push(...quote.candles);
+                            if (existing.length > 1500) existing.splice(0, existing.length - 1500);
+                        }
+                        state.coins[symbol] = { ...quote, candles: existing };
+                    } else {
+                        state.coins[symbol] = quote;
+                    }
+                }
+            } else {
+                state.coins = incoming;
+            }
+            const nextCoins = state.coins;
 
             // Preserve the user's chosen symbol if it exists in this market's feed
             // so in-flight 1s broadcasts never snap the chart back to an older symbol.
@@ -93,15 +123,18 @@ const tradingSlice = createSlice({
             state.maxDailyLossLimitPct = data.max_daily_loss_limit_pct ?? 3;
             state.killSwitchActive = Boolean(data.kill_switch_active);
             state.killSwitchReason = data.kill_switch_reason || '';
-            state.autoTradeEnabled = data.auto_trade_enabled !== undefined ? Boolean(data.auto_trade_enabled) : true;
-            state.equityCurve = data.equity_curve || [];
+            state.autoTradeEnabled = state.connected && typeof data.auto_trade_enabled === 'boolean'
+                ? data.auto_trade_enabled : null;
+            state.automation = data.automation ?? null;
+            state.serverTime = data.server_time ?? null;
+            if (!data.keep_decisions) state.decisions = data.decisions || [];
+            if (!data.keep_equity_curve) state.equityCurve = data.equity_curve || [];
 
             state.tradesInWindow = data.trades_in_window ?? 0;
-            state.canTrade = data.can_trade ?? true;
-            state.nextTradeIn = data.next_trade_in ?? 0;
+            state.canTrade = state.connected && (data.can_trade ?? false);
             state.marketOpen = data.market_open ?? true;
 
-            state.trades = data.trades || [];
+            if (!data.keep_trades) state.trades = data.trades || [];
         },
 
         setActiveSymbol: (state, action) => {
@@ -109,10 +142,8 @@ const tradingSlice = createSlice({
         },
 
         setMarketType: (state, action) => {
-            state.marketType = action.payload;
-            state.connected = false;
-            state.coins = {};
-            state.trades = [];
+            if (state.marketType === action.payload) return;
+            Object.assign(state, initialState, { marketType: action.payload });
             state.activeSymbol = action.payload === 'stocks' ? 'AAPL' : 'BTCUSDT';
         },
     },
@@ -173,7 +204,7 @@ export const selectGlobalStats = createSelector(
         equityCurve: trading.equityCurve,
         tradesInWindow: trading.tradesInWindow,
         canTrade: trading.canTrade,
-        nextTradeIn: trading.nextTradeIn,
+        automation: trading.automation,
         lastUpdate: trading.lastUpdate,
         engineName: trading.engineName,
     })

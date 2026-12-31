@@ -214,6 +214,29 @@ impl Api {
 
     async fn trade(&self, action: TradeAction) -> Result<String> {
         match action {
+            TradeAction::Automation { market, change } => {
+                let mut body = json!({"market": market.name()});
+                match &change {
+                    PaperChange::Entries(enabled) => body["enabled"] = json!(enabled),
+                    PaperChange::Filter(mode) => body["strategy"] = json!(mode),
+                    PaperChange::Interval(tf) => body["timeframe"] = json!(tf),
+                    PaperChange::RiskBps(bps) => body["risk_pct"] = json!(f64::from(*bps) / 100.),
+                }
+                let request = self
+                    .http
+                    .post(self.base.join("api/automation")?)
+                    .json(&body)
+                    .timeout(Duration::from_secs(10));
+                let confirmation: Value = response(request).await?;
+                ensure!(
+                    confirmation["ok"] == true && confirmation["market"] == market.name(),
+                    "Could not verify the paper settings response"
+                );
+                Ok(format!(
+                    "Local sim · {} · {change} · confirmed",
+                    market.name()
+                ))
+            }
             TradeAction::Open {
                 market,
                 symbol,
@@ -407,12 +430,14 @@ impl Api {
     }
 
     async fn stream(&self, market: Market, sender: Sender) {
-        let url = self.socket_url(market);
+        let mut url = self.socket_url(market);
+        url.query_pairs_mut().append_pair("stream", "delta");
         let mut delay = 1;
         loop {
             let result = async {
                 let (mut socket, _) =
                     timeout(Duration::from_secs(5), connect_async(url.as_str())).await??;
+                let mut initialized = false;
                 loop {
                     let msg = timeout(Duration::from_secs(10), socket.next())
                         .await
@@ -423,6 +448,11 @@ impl Api {
                             let mut snapshot: Snapshot = serde_json::from_str(data.as_str())
                                 .context("Invalid dashboard snapshot")?;
                             ensure!(snapshot.market_type == market, "Unexpected market on feed");
+                            ensure!(
+                                initialized || !snapshot.delta,
+                                "Missing initial feed snapshot"
+                            );
+                            initialized = true;
                             for quote in snapshot.coins.values_mut() {
                                 quote.normalize_candles();
                             }

@@ -93,8 +93,17 @@ fn history(key: &ChartKey) -> anyhow::Result<History> {
 }
 
 fn snapshot(market: Market) -> Snapshot {
+    let native = market.native_interval();
     let mut data = Snapshot {
         market_type: market,
+        server_time: AS_OF + 37,
+        auto_trade_enabled: true,
+        automation: Some(Automation {
+            strategy: "adaptive".into(),
+            timeframe: native.to_string(),
+            native_timeframe: native.to_string(),
+            risk_pct: 0.5,
+        }),
         capital: if market == Market::Crypto {
             10000.35
         } else {
@@ -123,6 +132,10 @@ fn snapshot(market: Market) -> Snapshot {
             },
             fees: 0.15,
             reason: "TAKE_PROFIT".into(),
+            entry_time: "2026-06-01T15:10:00+00:00".into(),
+            source: "auto".into(),
+            entry_reason: "Range reversal".into(),
+            bars_held: if market == Market::Crypto { 24 } else { 4 },
         }],
         ..Snapshot::default()
     };
@@ -134,6 +147,32 @@ fn snapshot(market: Market) -> Snapshot {
             days: 1,
         })
         .expect("known demo ticker");
+        let (status, reason) = match symbol {
+            "AAPL" => ("long", "Trend continuation · managing position"),
+            "ETHUSDT" | "MSFT" => ("blocked", "Target below the fee and spread threshold"),
+            "SOLUSDT" | "NVDA" => ("cooldown", "Post-loss cooldown · 2 native bars left"),
+            _ => ("waiting", "Waiting for RSI 45–70 and volume"),
+        };
+        let checks = if status == "cooldown" {
+            BTreeMap::new()
+        } else {
+            BTreeMap::from([
+                ("EMA 9/21/50 aligned".into(), true),
+                ("Above EMA 200".into(), true),
+                ("MACD momentum".into(), true),
+                ("Directional spread".into(), true),
+                ("RSI 45–70".into(), status != "waiting"),
+                ("Volume z > -0.3".into(), status != "waiting"),
+                ("Candle imbalance".into(), true),
+                ("Inside band limit".into(), true),
+            ])
+        };
+        data.decisions.push(DecisionEvent {
+            symbol: symbol.into(),
+            at: AS_OF,
+            status: status.into(),
+            reason: reason.into(),
+        });
         data.coins.insert(
             symbol.into(),
             Quote {
@@ -142,6 +181,19 @@ fn snapshot(market: Market) -> Snapshot {
                 candles: history.candles,
                 indicators: history.latest_indicators,
                 signal_direction: "HOLD".into(),
+                automation: Some(DecisionState {
+                    status: status.into(),
+                    reason: reason.into(),
+                    last_evaluation: Some(AS_OF),
+                    next_evaluation: matches!(status, "waiting" | "blocked")
+                        .then_some(AS_OF + native.secs),
+                    regime: "trending_up".into(),
+                    bars: 180,
+                    warmup: 55,
+                    cooldown: if status == "cooldown" { 2 } else { 0 },
+                    checks,
+                    stale: false,
+                }),
                 ..Quote::default()
             },
         );
@@ -158,6 +210,9 @@ fn snapshot(market: Market) -> Snapshot {
             unrealized_pnl: pnl,
             stop_loss: 201.60,
             take_profit: 208.80,
+            source: "auto".into(),
+            bars_held: 6,
+            entry_time: "2026-06-01T15:30:00+00:00".into(),
         });
     }
     data

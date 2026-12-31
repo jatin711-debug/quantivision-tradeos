@@ -98,6 +98,13 @@ def exercise(directory: Path, *, release: bool) -> None:
                 print(f"Passed {label}")
 
             check("crypto desk", [], "BTCUSDT · 15m", "15:34", "SHORT", "LOCAL SIM", "Old bar", "OLD · 1m feed")
+            check("paper automation", ["--view", "automation"], "LOCAL SIM", "PAUSED", "ADAPTIVE",
+                  "1m", "LAST CHECK", "DECISION HISTORY", "100 bars")
+            check("stock automation", ["--market", "stocks", "--command", "auto", "--width", "80", "--height", "24"],
+                  "STOCKS", "5m", "AAPL", "PAUSED", "NEXT CHECK")
+            check("paper control confirmation", ["--trade", "--view", "automation", "--command", "auto on"],
+                  "ENABLE AUTOMATIC ENTRIES", "LOCAL SIM", "no broker orders")
+            assert not hub.crypto_ledger.auto_trade_enabled and not hub.stocks_ledger.auto_trade_enabled
             closes = generate_synthetic_ohlcv(500, 50_000, "15m").close.round(6)
             expected_emas = []
             for period in (9, 21):
@@ -153,5 +160,5 @@ if __name__ == "__main__":
         patch("dotenv.load_dotenv", return_value=False),
         patch("requests.sessions.Session.request", side_effect=AssertionError("External request")),
     ):
-        sys.modules.update(chronos=None, timesfm=None, timesfm3=None, torch=None)
+        sys.modules.update(chronos=None, timesfm=None, timesfm3=None, torch=None, yfinance=None)
         exercise(Path(temp), release=args.release)

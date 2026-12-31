@@ -421,6 +421,7 @@ fn compact_desk_keeps_risk_and_can_scroll_beyond_the_trade_preview() {
             exit_price: 102.,
             fees: 0.,
             reason: "TEST".into(),
+            ..Trade::default()
         });
     }
     press(&mut app, KeyCode::Char('p'));
@@ -1000,6 +1001,140 @@ fn opt_in_trade_mode_requires_two_step_confirmation() {
             ..
         })] if symbol == "ETHUSDT"
     ));
+}
+
+#[test]
+fn paper_monitor_scales_and_only_confirms_local_changes() {
+    let mut demo = example();
+    enter(&mut demo, "auto");
+    assert_eq!(demo.view, View::Automation);
+    for (width, height) in [(64, 18), (80, 24), (100, 24), (124, 32), (170, 44)] {
+        let frame = snapshot(&demo, width, height).unwrap();
+        for token in [
+            "LOCAL SIM",
+            "ADAPTIVE",
+            "00:23",
+            "LAST CHECK",
+            "DECISION HISTORY",
+            "RSI",
+        ] {
+            assert!(frame.contains(token), "{token}\n{frame}");
+        }
+        if width >= 80 {
+            assert!(frame.contains("PASS") && frame.contains("WAIT"));
+        }
+    }
+    assert!(demo.execute("auto on").is_err() && demo.requests.is_empty());
+    let mut app = App::new(key(), View::Automation, false);
+    app.requests.clear();
+    app.apply(Update::Feed(demo.feed.take().unwrap()));
+    for request in [
+        "auto off",
+        "auto on",
+        "auto tf 5m",
+        "auto risk 0.3",
+        "auto filter trend",
+    ] {
+        assert!(app.execute(request).unwrap_err().contains("Read-only"));
+    }
+    app.trade_enabled = true;
+    app.alpaca_paper = true;
+    assert!(app.execute("auto tf 5m").is_err());
+    press(&mut app, KeyCode::Char(' '));
+    let modal = snapshot(&app, 100, 26).unwrap();
+    assert!(modal.contains("LOCAL SIM") && modal.contains("PAUSE AUTOMATIC ENTRIES"));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.requests.is_empty());
+    enter(&mut app, "auto off");
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(
+        app.requests.pop(),
+        Some(Request::Trade(TradeAction::Automation {
+            market: Market::Crypto,
+            change: PaperChange::Entries(false)
+        }))
+    ));
+    app.feed.as_mut().unwrap().auto_trade_enabled = false;
+    for request in [
+        "auto risk 0",
+        "auto risk NaN",
+        "auto risk 1.1",
+        "auto risk 0.001",
+        "auto tf 7m",
+        "auto filter invalid",
+    ] {
+        assert!(app.execute(request).is_err());
+    }
+    app.execute("auto risk 0.25").unwrap();
+    press(&mut app, KeyCode::Char('y'));
+    assert!(matches!(
+        app.requests.pop(),
+        Some(Request::Trade(TradeAction::Automation {
+            market: Market::Crypto,
+            change: PaperChange::RiskBps(25)
+        }))
+    ));
+    app.apply(Update::Disconnected("fixture".into()));
+    assert!(app.execute("auto on").is_err());
+    let frame = snapshot(&app, 120, 30).unwrap();
+    assert!(frame.contains("OFFLINE") && !frame.contains("00:23"));
+}
+
+#[test]
+fn delta_feed_keeps_history_replaces_partial_and_resets_on_reconnect() {
+    let mut app = example();
+    let original = app.quote().unwrap().candles.len();
+    let latest = app.quote().unwrap().candles.last().unwrap().timestamp;
+    let mut change = Snapshot {
+        delta: true,
+        keep_trades: true,
+        keep_decisions: true,
+        removed_symbols: vec!["ETHUSDT".into()],
+        ..Snapshot::default()
+    };
+    change.coins.insert(
+        "BTCUSDT".into(),
+        Quote {
+            candles: vec![bar(latest, 14., 8.), bar(latest + 60, 15., 2.)],
+            candles_delta: true,
+            ..Quote::default()
+        },
+    );
+    app.apply(Update::Feed(change));
+    let q = app.quote().unwrap();
+    assert_eq!(q.candles.len(), original + 1);
+    assert_eq!(q.candles[original - 1].close, 14.);
+    let s = app.feed.as_ref().unwrap();
+    assert_eq!(s.trades.len(), 1);
+    assert_eq!(s.decisions.len(), 3);
+    assert!(!s.coins.contains_key("ETHUSDT") && s.coins.contains_key("SOLUSDT"));
+    app.apply(Update::Feed(Snapshot {
+        delta: true,
+        ..Snapshot::default()
+    }));
+    assert_eq!(app.quote().unwrap().candles.len(), original + 1);
+    assert!(app.feed.as_ref().unwrap().trades.is_empty());
+    app.apply(Update::Disconnected("test".into()));
+    app.apply(feed(vec![bar(900, 19., 1.)]));
+    assert_eq!(app.quote().unwrap().candles.len(), 1);
+    assert_eq!(app.feed.as_ref().unwrap().coins.len(), 1);
+}
+
+#[test]
+fn ledger_shows_entry_origin_and_distinct_times() {
+    let mut app = example();
+    app.execute("ledger").unwrap();
+    let frame = snapshot(&app, 120, 32).unwrap();
+    for token in [
+        "AUTO",
+        "15:10:00",
+        "15:34:00",
+        "24 bars",
+        "Range reversal",
+        "TAKE_PROFIT",
+    ] {
+        assert!(frame.contains(token), "{token}\n{frame}");
+    }
 }
 
 #[test]

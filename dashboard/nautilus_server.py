@@ -20,13 +20,16 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import sys
+import time
 from collections import deque
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Deque, Dict, List, Optional, Set
+from uuid import uuid4
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -36,7 +39,9 @@ from pydantic import BaseModel, Field
 import uvicorn
 import websockets
 
+from dashboard.automation import AutomationRequest, NATIVE_SECONDS, NS, PaperAutomation
 from dashboard.database import Database, PositionRecord as DBPositionRecord, TradeRecord as DBTradeRecord
+from dashboard.stream import FeedClient
 from nautilus_engine.backtest.portfolio_runner import NautilusPortfolioRunner
 from nautilus_engine.backtest.runner import NautilusBacktestRunner
 from nautilus_engine.config import (
@@ -52,7 +57,7 @@ from nautilus_engine.features.streaming import FeatureSnapshot, StreamingFeature
 from nautilus_engine.live.alpaca_executor import AlpacaBrokerClient, AlpacaLiveExecutor
 from nautilus_engine.live.binance_executor import BinanceLiveExecutor, BinanceTestnetClient
 from nautilus_engine.live.node import PaperExecutionLedger, PaperPosition, PaperTrade
-from nautilus_engine.strategies.adaptive_regime_strategy import AdaptiveRegimeConfig, AdaptiveRegimeStrategy
+from nautilus_engine.strategies.adaptive_regime_strategy import AdaptiveRegimeConfig
 from nautilus_engine.strategies.base import SignalDecision
 
 logging.basicConfig(
@@ -145,6 +150,8 @@ class ForecastRequest(BaseModel):
 @dataclass
 class SymbolFeedState:
     symbol: str
+    backfill_before: int = 0
+    stream_id: str = field(default_factory=lambda: uuid4().hex)
     candles: Deque[Dict[str, Any]] = field(default_factory=lambda: deque(maxlen=1500))
     current_price: float = 0.0
     price_change_pct: float = 0.0
@@ -153,14 +160,6 @@ class SymbolFeedState:
         default_factory=lambda: {"direction": 0, "confidence": 0.0, "reason": "Warming up", "regime": "warmup"}
     )
     indicators: Dict[str, Any] = field(default_factory=dict)
-
-
-def _evaluate_adaptive_snapshot(snap: FeatureSnapshot, cfg: AdaptiveRegimeConfig) -> SignalDecision:
-    """Stateless wrapper sharing exact AdaptiveRegimeStrategy decision logic."""
-    # Reuse exact strategy decision rules without needing a full TradingNode actor
-    strat = AdaptiveRegimeStrategy.__new__(AdaptiveRegimeStrategy)
-    strat.cfg = cfg
-    return AdaptiveRegimeStrategy.evaluate_signal(strat, snap)
 
 
 def _build_candle_payload(
@@ -268,8 +267,8 @@ class UnifiedMarketHub:
         self.active_crypto_symbol = self.settings.default_crypto_symbols[0]
         self.active_stock_symbol = self.settings.default_equity_symbols[0]
 
-        self.crypto_clients: Set[WebSocket] = set()
-        self.stock_clients: Set[WebSocket] = set()
+        self.crypto_clients: Set[FeedClient] = set()
+        self.stock_clients: Set[FeedClient] = set()
 
         self._strategy_cfg = AdaptiveRegimeConfig(
             instrument_id="BTCUSDT.BINANCE",
@@ -293,6 +292,10 @@ class UnifiedMarketHub:
             "ready": False,
         }
         self._restore_from_db()
+        self.automation = {
+            market: PaperAutomation(market, self.get_ledger(market), self.db)
+            for market in NATIVE_SECONDS
+        }
 
     def get_ledger(self, market: str) -> PaperExecutionLedger:
         return self.stocks_ledger if market == "stocks" else self.crypto_ledger
@@ -314,12 +317,17 @@ class UnifiedMarketHub:
                     gross_pnl=tr.gross_pnl,
                     fee=tr.fees,
                     net_pnl=tr.net_pnl,
-                    entry_time=tr.timestamp,
+                    entry_time=tr.entry_time,
                     exit_time=tr.timestamp,
                     reason=tr.reason,
                     strategy=f"Nautilus-{market}",
-                )
+                    source=tr.source,
+                    entry_reason=tr.entry_reason,
+                    bars_held=tr.bars_held,
+                ), market=market,
             )
+            self.automation[market].event(tr.symbol, int(time.time()), "closed", tr.reason)
+            self.automation[market].save()
         except Exception as exc:
             logger.warning("SQLite save_trade failed for %s: %s", tr.id, exc)
 
@@ -338,8 +346,13 @@ class UnifiedMarketHub:
                     take_profit=pos.take_profit,
                     highest_price=pos.peak_price,
                     lowest_price=pos.trough_price,
-                    initial_stop_loss=pos.stop_loss,
+                    initial_stop_loss=pos.entry_price + (-pos.initial_risk if pos.side == "LONG" else pos.initial_risk),
                     trailing_active=pos.trailing_active,
+                    entry_fee=pos.entry_fee,
+                    entry_reason=pos.reason,
+                    source=pos.source,
+                    bars_held=pos.bars_held,
+                    entry_bar_ns=pos.entry_bar_ns,
                 )
             )
         except Exception as exc:
@@ -355,7 +368,7 @@ class UnifiedMarketHub:
     def _restore_from_db(self) -> None:
         """Restore persisted trades & open positions from SQLite on server startup."""
         try:
-            saved_trades = list(reversed(self.db.load_all_trades(limit=500)))
+            saved_trades = list(reversed(self.db.load_all_trades(limit=-1)))
             for rec in saved_trades:
                 is_stock = (
                     str(rec.strategy).endswith("-stocks")
@@ -374,6 +387,10 @@ class UnifiedMarketHub:
                     net_pnl=float(rec.net_pnl),
                     reason=rec.reason or "",
                     timestamp=rec.exit_time or rec.entry_time or "",
+                    entry_time=rec.entry_time if rec.source != "unknown" or rec.entry_time != rec.exit_time else "",
+                    entry_reason=rec.entry_reason,
+                    source=rec.source,
+                    bars_held=rec.bars_held,
                 )
                 ledger.trades.append(tr)
                 ledger.realized_pnl += tr.net_pnl
@@ -396,6 +413,7 @@ class UnifiedMarketHub:
                     pos_id = raw_id
                 ledger = self.get_ledger(market)
                 sym = str(prec.symbol).upper()
+                self.get_symbols_map(market).setdefault(sym, SymbolFeedState(sym))
                 ledger.positions[sym] = PaperPosition(
                     id=pos_id,
                     symbol=sym,
@@ -404,14 +422,19 @@ class UnifiedMarketHub:
                     qty=float(prec.size),
                     stop_loss=float(prec.stop_loss),
                     take_profit=float(prec.take_profit),
-                    initial_risk=max(abs(float(prec.entry_price) - float(prec.stop_loss)), 1e-6),
+                    initial_risk=max(abs(float(prec.entry_price) - float(prec.initial_stop_loss or prec.stop_loss)), 1e-6),
                     entry_time=str(prec.entry_time),
-                    entry_fee=0.0,
+                    entry_fee=prec.entry_fee,
                     peak_price=float(prec.highest_price or prec.entry_price),
                     trough_price=float(prec.lowest_price or prec.entry_price),
                     trailing_active=bool(prec.trailing_active),
-                    reason="RESTORED_FROM_DB",
+                    reason=prec.entry_reason or "Restored position",
+                    source=prec.source,
+                    bars_held=prec.bars_held,
+                    entry_bar_ns=prec.entry_bar_ns,
                 )
+                ledger.cash -= prec.entry_fee
+                ledger.total_fees += prec.entry_fee
             if saved_trades or saved_positions:
                 logger.info(
                     "Restored %d trades and %d open positions from SQLite (%s)",
@@ -554,86 +577,109 @@ class UnifiedMarketHub:
         self._tasks.clear()
 
     def _ingest_bar(
-        self,
-        market: str,
-        symbol: str,
-        o: float,
-        h: float,
-        l: float,
-        c: float,
-        v: float,
-        ts_ns: int,
-        allow_trading: bool = True,
+        self, market: str, symbol: str, o: float, h: float, l: float, c: float,
+        v: float, ts_ns: int, allow_trading: bool = True, *, closed: bool = True,
     ) -> None:
+        """Route history, intrabar marks and confirmed closes separately."""
         ledger = self.get_ledger(market)
-        sym_map = self.get_symbols_map(market)
+        auto = self.automation[market]
         sym = symbol.upper()
+        sym_map = self.get_symbols_map(market)
         if sym not in sym_map:
-            sym_map[sym] = SymbolFeedState(symbol=sym)
+            sym_map[sym] = SymbolFeedState(sym)
         state = sym_map[sym]
+        ts = ts_ns // NS
+        last = ledger.last_snapshots.get(sym)
+        if (last and ts_ns <= last.ts_ns) or ts_ns < ledger.last_quote_ns.get(sym, 0):
+            return
+        if (not all(map(math.isfinite, (o, h, l, c, v))) or v < 0 or l <= 0
+                or l > min(o, c) or h < max(o, c)):
+            return
 
-        eval_fn = (lambda s: _evaluate_adaptive_snapshot(s, self._strategy_cfg)) if allow_trading else None
-        prev_trade_count = len(ledger.trades)
-        prev_pos = ledger.positions.get(sym)
-        res = ledger.on_bar(sym, o, h, l, c, v, ts_ns, evaluate_fn=eval_fn)
-        snap: FeatureSnapshot = res["snapshot"]
-        decision: SignalDecision = res["decision"]
+        before = len(ledger.trades)
+        if closed:
+            signal = auto.aggregate(sym, ts, o, h, l, c, v)
+            due = auto.interval == auto.native or signal is not None
+            checks = {}
+            result = ledger.on_bar(
+                sym, o, h, l, c, v, ts_ns,
+                evaluate_fn=(lambda snap: auto.evaluate(snap, self._strategy_cfg, checks)) if due else None,
+                history_only=not allow_trading, signal_snapshot=signal,
+            )
+            snap = result["snapshot"]
+            state.indicators = snap.to_dashboard_dict()
+            if allow_trading and due:
+                auto.record(sym, ts + auto.native, result, signal or snap, checks)
+            if due or not allow_trading:
+                decision = result["decision"]
+                state.last_signal = {
+                    "direction": decision.direction if result["status"] == "entered" else 0,
+                    "confidence": round(decision.confidence, 3) if result["status"] == "entered" else 0.0,
+                    "reason": result.get("reason", "History loaded"),
+                    "regime": (signal or snap).regime.value,
+                }
+        elif allow_trading:
+            if not ledger.on_quote(sym, c, ts_ns):
+                return
+        else:
+            # An unfinished preload candle is useful on the chart, but must
+            # never trigger a stop against a position restored from SQLite.
+            ledger.last_prices[sym] = c
+            ledger.last_quote_ns[sym] = ts_ns
 
-        # Persist any newly completed trade or position change to SQLite
-        if len(ledger.trades) > prev_trade_count:
-            for tr in ledger.trades[prev_trade_count:]:
-                self.persist_trade(market, tr)
-            if prev_pos is not None and sym not in ledger.positions:
-                self.delete_persisted_position(market, prev_pos.id)
-
-        cur_pos = ledger.positions.get(sym)
-        if cur_pos is not None and (prev_pos is None or cur_pos.id != prev_pos.id):
-            self.persist_position(market, cur_pos)
+        if allow_trading:
+            for trade in ledger.trades[before:]:
+                self.persist_trade(market, trade)
+            if closed and sym in ledger.positions:
+                self.persist_position(market, ledger.positions[sym])
+            if closed or len(ledger.trades) > before:
+                auto.save()
 
         if state.open_price_ref <= 0:
             state.open_price_ref = o
         state.current_price = c
-        state.price_change_pct = ((c - state.open_price_ref) / max(state.open_price_ref, 1e-9)) * 100.0
-        ind = snap.to_dashboard_dict()
-        state.indicators = ind
-        state.last_signal = {
-            "direction": decision.direction,
-            "confidence": round(decision.confidence, 3),
-            "reason": decision.reason or f"Regime: {snap.regime.value}",
-            "regime": snap.regime.value,
-        }
-
-        candle_payload = _build_candle_payload(o, h, l, c, v, ts_ns, ind)
-        ts_sec = candle_payload["timestamp"]
-        if state.candles and state.candles[-1].get("timestamp") == ts_sec:
-            state.candles[-1] = candle_payload
+        state.price_change_pct = (c / state.open_price_ref - 1.0) * 100.0
+        if state.indicators:
+            candle = _build_candle_payload(o, h, l, c, v, ts_ns, state.indicators)
         else:
-            state.candles.append(candle_payload)
+            candle = {"timestamp": ts, "time": datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M"),
+                      "open": o, "high": h, "low": l, "close": c, "volume": v}
+        candle["closed"] = closed
+        if state.candles and state.candles[-1]["timestamp"] == ts:
+            state.candles[-1] = candle
+        else:
+            state.candles.append(candle)
+
+    def _ingest_frame(self, market: str, sym: str, frame, *, preload: bool, now_ns: int | None = None) -> None:
+        """Only a newly completed, fresh candle can generate an entry.
+
+        Providers timestamp candle opens. Polls frequently include the next
+        forming candle and an unchanged previous close, including overnight.
+        """
+        if frame.empty or sym not in self.get_symbols_map(market):
+            return
+        now = time.time_ns() if now_ns is None else now_ns
+        step = NATIVE_SECONDS[market] * NS
+        ledger = self.get_ledger(market)
+        last = ledger.last_snapshots.get(sym)
+        if last:
+            after = datetime.fromtimestamp(last.ts_ns / NS, timezone.utc)
+            frame = frame.iloc[frame.index.searchsorted(after, side="right"):]
+        for row in frame.tail(1500).itertuples():
+            ts = int(row.Index.value)
+            if ts > now:
+                continue
+            closed = ts + step <= now
+            fresh = ts + (2 if closed else 1) * step > now
+            self._ingest_bar(
+                market, sym, row.open, row.high, row.low, row.close, row.volume, ts,
+                allow_trading=not preload and fresh, closed=closed,
+            )
 
     async def _preload_and_stream_crypto(self) -> None:
-        """Preload historical 1m klines then connect to free Binance public WebSocket."""
-        loop = asyncio.get_running_loop()
-        for sym in list(self.crypto_symbols.keys()):
-            try:
-                df = await loop.run_in_executor(
-                    None,
-                    lambda s=sym: fetch_binance_klines(s, timeframe="1m", limit=180),
-                )
-                for ts, row in df.iterrows():
-                    self._ingest_bar(
-                        "crypto",
-                        sym,
-                        float(row["open"]),
-                        float(row["high"]),
-                        float(row["low"]),
-                        float(row["close"]),
-                        float(row["volume"]),
-                        int(ts.value),
-                        allow_trading=False,  # Warmup only; don't back-fill fake historical orders
-                    )
-                logger.info("Preloaded %d 1m crypto bars for %s", len(df), sym)
-            except Exception as exc:
-                logger.warning("Crypto preload failed for %s: %s", sym, exc)
+        """Seed completed klines, then subscribe to public 1m updates."""
+        for sym in list(self.crypto_symbols):
+            await self._load_symbol("crypto", sym)
 
         # Free Binance combined kline WebSocket stream (rebuilds stream URL if symbols change)
         ws_bases = [
@@ -653,21 +699,31 @@ class UnifiedMarketHub:
                         if not self._running:
                             break
                         msg = json.loads(raw)
-                        data = msg.get("data", msg)
-                        k = data.get("k")
+                        k = msg.get("data", msg).get("k")
                         if not k:
                             continue
                         sym = str(k["s"]).upper()
+                        if sym not in self.crypto_symbols:
+                            continue
+                        ts_ns = int(k["t"]) * 1_000_000
+                        last = self.crypto_ledger.last_snapshots.get(sym)
+                        if last and ts_ns - last.ts_ns > 60 * NS:
+                            # Seed any closes missed during a reconnect. Never
+                            # execute a signal retroactively during catch-up.
+                            state = self.crypto_symbols[sym]
+                            if state.backfill_before != ts_ns:
+                                state.backfill_before = ts_ns
+                                await self._load_symbol("crypto", sym, before_ns=ts_ns)
+                            if sym not in self.crypto_symbols:
+                                continue
+                        closed = bool(k.get("x", False))
+                        age_ns = time.time_ns() - ts_ns
+                        if age_ns < -5 * NS:
+                            continue
                         self._ingest_bar(
-                            "crypto",
-                            sym,
-                            float(k["o"]),
-                            float(k["h"]),
-                            float(k["l"]),
-                            float(k["c"]),
-                            float(k["v"]),
-                            int(k["t"]) * 1_000_000,
-                            allow_trading=bool(k.get("x", False)),  # Trade on closed 1m bar
+                            "crypto", sym, float(k["o"]), float(k["h"]), float(k["l"]),
+                            float(k["c"]), float(k["v"]), ts_ns, closed=closed,
+                            allow_trading=age_ns < (120 if closed else 60) * NS,
                         )
             except asyncio.CancelledError:
                 break
@@ -677,130 +733,100 @@ class UnifiedMarketHub:
             finally:
                 self._crypto_ws = None
 
+    async def _load_symbol(self, market: str, sym: str, *, before_ns: int | None = None) -> None:
+        """Preload indicators only. Never replay position management on history."""
+        auto = self.automation[market]
+        limit = max(180, 60 * auto.interval // auto.native)
+        try:
+            if market == "crypto":
+                frame = await asyncio.to_thread(fetch_binance_klines, sym, timeframe="1m", limit=limit)
+            else:
+                frame = await asyncio.to_thread(fetch_equity_bars, sym, timeframe="5m", days=5)
+            if before_ns is not None:
+                cutoff = datetime.fromtimestamp(before_ns / NS, timezone.utc)
+                frame = frame[frame.index < cutoff]
+            self._ingest_frame(market, sym, frame.tail(limit), preload=True)
+        except Exception as exc:
+            logger.warning("Preload failed for %s (%s): %s", sym, market, exc)
+
     async def add_symbol(self, market: str, symbol: str) -> str:
-        """Dynamically add a crypto pair or US equity ticker and preload its historical bars."""
         sym = symbol.strip().upper()
         if market == "crypto" and not sym.endswith("USDT"):
             sym = f"{sym}USDT"
-        sym_map = self.get_symbols_map(market)
-        if sym not in sym_map:
-            sym_map[sym] = SymbolFeedState(symbol=sym)
-
-        loop = asyncio.get_running_loop()
-        try:
-            if market == "crypto":
-                df = await loop.run_in_executor(
-                    None, lambda s=sym: fetch_binance_klines(s, timeframe="1m", limit=180)
-                )
-            else:
-                df = await loop.run_in_executor(
-                    None, lambda s=sym: fetch_equity_bars(s, timeframe="5m", days=5)
-                )
-                df = df.tail(180)
-            for ts, row in df.iterrows():
-                self._ingest_bar(
-                    market,
-                    sym,
-                    float(row["open"]),
-                    float(row["high"]),
-                    float(row["low"]),
-                    float(row["close"]),
-                    float(row["volume"]),
-                    int(ts.value),
-                    allow_trading=False,
-                )
-            logger.info("Dynamically preloaded %d bars for %s (%s)", len(df), sym, market)
-        except Exception as exc:
-            logger.warning("Dynamic preload failed for %s (%s): %s", sym, market, exc)
-
+        symbols = self.get_symbols_map(market)
+        added = sym not in symbols
+        if added:
+            symbols[sym] = SymbolFeedState(sym)
+            await self._load_symbol(market, sym)
         if market == "stocks":
             self.active_stock_symbol = sym
         else:
             self.active_crypto_symbol = sym
-            # Trigger Binance combined stream reconnect so live klines include the new pair
-            if self._crypto_ws is not None:
-                try:
-                    await self._crypto_ws.close()
-                except Exception:
-                    pass
+            if added and self._crypto_ws is not None:
+                await self._crypto_ws.close()
         return sym
 
     def remove_symbol(self, market: str, symbol: str) -> None:
         sym = symbol.strip().upper()
-        sym_map = self.get_symbols_map(market)
-        if len(sym_map) <= 1 or sym not in sym_map:
+        symbols = self.get_symbols_map(market)
+        ledger = self.get_ledger(market)
+        if len(symbols) <= 1 or sym not in symbols or sym in ledger.positions:
             return
-        del sym_map[sym]
+        del symbols[sym]
+        auto = self.automation[market]
+        for mapping in (ledger.feature_engines, ledger.last_snapshots, ledger.last_prices,
+                        ledger.last_quote_ns, auto.windows, auto.latest):
+            mapping.pop(sym, None)
         if market == "stocks" and self.active_stock_symbol == sym:
-            self.active_stock_symbol = next(iter(sym_map.keys()))
-        elif market != "stocks" and self.active_crypto_symbol == sym:
-            self.active_crypto_symbol = next(iter(sym_map.keys()))
+            self.active_stock_symbol = next(iter(symbols))
+        elif market == "crypto" and self.active_crypto_symbol == sym:
+            self.active_crypto_symbol = next(iter(symbols))
 
     async def _preload_and_poll_stocks(self) -> None:
-        """Load US Equities bars (Alpaca free IEX or Yahoo Finance) and refresh periodically."""
-        loop = asyncio.get_running_loop()
-        first_run = True
+        """Poll 5m bars. Evaluate only fresh, distinct, completed candles."""
         while self._running:
-            for sym in list(self.stock_symbols.keys()):
+            started = time.monotonic()
+            for sym in list(self.stock_symbols):
+                if sym not in self.stocks_ledger.last_snapshots:
+                    await self._load_symbol("stocks", sym)
+                    continue
                 try:
-                    df = await loop.run_in_executor(
-                        None,
-                        lambda s=sym: fetch_equity_bars(s, timeframe="5m", days=5),
-                    )
-                    if first_run:
-                        for ts, row in df.tail(180).iterrows():
-                            self._ingest_bar(
-                                "stocks",
-                                sym,
-                                float(row["open"]),
-                                float(row["high"]),
-                                float(row["low"]),
-                                float(row["close"]),
-                                float(row["volume"]),
-                                int(ts.value),
-                                allow_trading=False,
-                            )
-                    elif not df.empty:
-                        ts = df.index[-1]
-                        row = df.iloc[-1]
-                        self._ingest_bar(
-                            "stocks",
-                            sym,
-                            float(row["open"]),
-                            float(row["high"]),
-                            float(row["low"]),
-                            float(row["close"]),
-                            float(row["volume"]),
-                            int(ts.value),
-                            allow_trading=True,
-                        )
+                    frame = await asyncio.to_thread(fetch_equity_bars, sym, timeframe="5m", days=1)
+                    self._ingest_frame("stocks", sym, frame, preload=False)
                 except Exception as exc:
-                    logger.debug("Stock feed refresh skipped for %s: %s", sym, exc)
-            first_run = False
-            await asyncio.sleep(60)
+                    logger.warning("Stock refresh failed for %s: %s", sym, exc)
+            await asyncio.sleep(max(1, 60 - (time.monotonic() - started)))
 
     def build_payload(self, market: str) -> Dict[str, Any]:
         """Build unified WebSocket state payload backward-compatible with React dashboard."""
         ledger = self.get_ledger(market)
         sym_map = self.get_symbols_map(market)
         stats = ledger.stats_dict()
+        auto = self.automation[market]
+        now = int(time.time())
         active_sym = self.active_stock_symbol if market == "stocks" else self.active_crypto_symbol
 
         coins_payload: Dict[str, Any] = {}
         for sym, st in sym_map.items():
             pos = ledger.positions.get(sym)
-            sig_dir_num = st.last_signal.get("direction", 0)
+            info = auto.describe(sym, now)
+            signal = st.last_signal
+            if info["stale"] or not ledger.auto_trade_enabled or not pos:
+                signal = {**signal, "direction": 0, "confidence": 0.0, "reason": info["reason"]}
+            sig_dir_num = signal.get("direction", 0)
             sig_dir_str = "BUY" if sig_dir_num > 0 else ("SELL" if sig_dir_num < 0 else "HOLD")
             coins_payload[sym] = {
                 "symbol": sym,
+                "stream_id": st.stream_id,
                 "price": round(st.current_price, 6),
                 "change_pct": round(st.price_change_pct, 2),
                 "price_change_pct": round(st.price_change_pct, 2),
                 "candles": list(st.candles),
                 "indicators": st.indicators,
-                "signal": st.last_signal,
+                "signal": signal,
+                "automation": info,
                 "signal_direction": sig_dir_str,
-                "signal_confidence": st.last_signal.get("confidence", 0.0),
+                "signal_confidence": signal.get("confidence", 0.0),
                 "positions": [pos.to_dict()] if pos else [],
                 "auto_trade_enabled": ledger.auto_trade_enabled and not ledger.kill_switch_active,
             }
@@ -810,7 +836,10 @@ class UnifiedMarketHub:
             "connected": True,
             "engine": "NautilusTrader-Hybrid",
             "market_type": market,
-            "market_open": True,
+            "market_open": any(not q["automation"]["stale"] for q in coins_payload.values()),
+            "server_time": now,
+            "automation": {**auto.config(), "native_timeframe": f"{auto.native // 60}m"},
+            "decisions": list(auto.history),
             "active_symbol": active_sym,
             "capital": stats["capital"],
             "initial_capital": stats["initial_capital"],
@@ -832,8 +861,9 @@ class UnifiedMarketHub:
             "kill_switch_reason": stats["kill_switch_reason"],
             "auto_trade_enabled": stats["auto_trade_enabled"],
             "trades_in_window": 0,
-            "can_trade": not stats["kill_switch_active"],
-            "next_trade_in": 0,
+            "can_trade": stats["auto_trade_enabled"] and not stats["kill_switch_active"]
+                         and any(q["automation"]["status"] == "waiting" for q in coins_payload.values()),
+            "next_trade_in": None,
             "equity_curve": ledger.equity_curve[-200:],
             "coins": coins_payload,
             "trades": [t.to_dict() for t in ledger.trades[-50:]][::-1],
@@ -841,19 +871,29 @@ class UnifiedMarketHub:
 
     async def _broadcast_loop(self) -> None:
         while self._running:
+            started = time.monotonic()
+            sends = []
             for market, clients in (("crypto", self.crypto_clients), ("stocks", self.stock_clients)):
                 if not clients:
                     continue
-                payload = json.dumps(self.build_payload(market))
-                dead = []
-                for ws in list(clients):
-                    try:
-                        await ws.send_text(payload)
-                    except Exception:
-                        dead.append(ws)
-                for ws in dead:
-                    clients.discard(ws)
-            await asyncio.sleep(1.0)
+                payload = self.build_payload(market)
+                for client in list(clients):
+                    if not client.lock.locked():
+                        sends.append(self._send_feed(client, clients, payload))
+            if sends:
+                await asyncio.gather(*sends)
+            await asyncio.sleep(max(0, 1 - (time.monotonic() - started)))
+
+    @staticmethod
+    async def _send_feed(client, clients, payload) -> None:
+        try:
+            await client.send(lambda: payload)
+        except Exception:
+            clients.discard(client)
+            try:
+                await client.socket.close(code=1011)
+            except Exception:
+                pass
 
 
 hub = UnifiedMarketHub()
@@ -1192,6 +1232,17 @@ async def get_live_alpaca_state():
         return {"connected": False, "error": str(exc), "positions": [], "open_orders": []}
 
 
+@app.post("/api/automation")
+async def configure_automation(req: AutomationRequest):
+    """Set local paper controls explicitly. This endpoint has no broker target."""
+    auto = hub.automation[req.market]
+    try:
+        auto.configure(req, hub.get_symbols_map(req.market))
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"ok": True, "market": req.market, "automation": auto.config()}
+
+
 @app.post("/api/kill-switch")
 async def kill_switch(req: KillSwitchRequest):
     targets = ["crypto", "stocks"] if req.market == "all" else [req.market]
@@ -1199,16 +1250,13 @@ async def kill_switch(req: KillSwitchRequest):
     for m in targets:
         ledger = hub.get_ledger(m)
         if req.action == "trigger":
-            open_ids = [p.id for p in ledger.positions.values()]
             closed = ledger.trigger_kill_switch(req.reason)
             for tr in closed:
                 hub.persist_trade(m, tr)
-            for pid in open_ids:
-                hub.delete_persisted_position(m, pid)
             closed_count += len(closed)
         else:
             ledger.reset_kill_switch()
-            ledger.auto_trade_enabled = True
+        hub.automation[m].save()
     return {
         "ok": True,
         "action": req.action,
@@ -1283,6 +1331,7 @@ async def manual_trade(req: ManualTradeRequest):
     snap = ledger.last_snapshots.get(sym)
     if snap is None:
         raise HTTPException(status_code=400, detail=f"No market data loaded yet for {sym}")
+    snap = replace(snap, close=ledger.last_prices[sym])
     decision = SignalDecision(
         direction=1 if req.side == "LONG" else -1,
         confidence=1.0,
@@ -1292,7 +1341,10 @@ async def manual_trade(req: ManualTradeRequest):
     )
     pos = ledger.open_position(sym, decision, snap)
     if pos is None:
-        raise HTTPException(status_code=400, detail="Order blocked by risk guardrails or open position already exists")
+        raise HTTPException(
+            status_code=400,
+            detail=ledger.last_block.get(sym) or "Order blocked by risk guardrails or open position already exists",
+        )
     hub.persist_position(req.market, pos)
     return {"ok": True, "execution_mode": "local", "position": pos.to_dict()}
 
@@ -1320,13 +1372,10 @@ async def close_position(market: str, symbol: str, execution_mode: str = "local"
     px = ledger.last_prices.get(sym)
     if px is None:
         raise HTTPException(status_code=404, detail=f"No price found for {sym}")
-    prev_pos = ledger.positions.get(sym)
     tr = ledger.close_position(sym, px, reason="MANUAL_CLOSE")
     if tr is None:
         raise HTTPException(status_code=404, detail=f"No open position for {sym}")
     hub.persist_trade(market, tr)
-    if prev_pos is not None:
-        hub.delete_persisted_position(market, prev_pos.id)
     return {"ok": True, "execution_mode": "local", "trade": tr.to_dict()}
 
 
@@ -1535,9 +1584,10 @@ async def live_emergency_flatten():
 async def _handle_ws(websocket: WebSocket, market: str):
     await websocket.accept()
     clients = hub.stock_clients if market == "stocks" else hub.crypto_clients
-    clients.add(websocket)
+    client = FeedClient(websocket)
     try:
-        await websocket.send_text(json.dumps(hub.build_payload(market)))
+        await client.send(lambda: hub.build_payload(market))
+        clients.add(client)
         while True:
             raw = await websocket.receive_text()
             msg = json.loads(raw)
@@ -1554,38 +1604,33 @@ async def _handle_ws(websocket: WebSocket, market: str):
                 await hub.add_symbol(market, str(msg["symbol"]))
             elif action == "remove_symbol" and msg.get("symbol"):
                 hub.remove_symbol(market, str(msg["symbol"]))
-            elif action == "toggle_auto_trade":
+            elif action in ("toggle_auto_trade", "set_auto_trade"):
                 ledger = hub.get_ledger(market)
-                if not ledger.kill_switch_active:
-                    ledger.auto_trade_enabled = not ledger.auto_trade_enabled
+                enabled = not ledger.auto_trade_enabled if action == "toggle_auto_trade" else msg.get("enabled")
+                if isinstance(enabled, bool) and not ledger.kill_switch_active:
+                    try:
+                        hub.automation[market].configure(
+                            AutomationRequest(market=market, enabled=enabled), hub.get_symbols_map(market)
+                        )
+                    except ValueError as exc:
+                        logger.warning("Paper automation change failed: %s", exc)
             elif action == "kill_switch":
-                ledger = hub.get_ledger(market)
-                open_ids = [p.id for p in ledger.positions.values()]
-                closed = ledger.trigger_kill_switch(msg.get("reason", "Dashboard WS Kill Switch"))
-                for tr in closed:
-                    hub.persist_trade(market, tr)
-                for pid in open_ids:
-                    hub.delete_persisted_position(market, pid)
+                await kill_switch(KillSwitchRequest(market=market, reason=msg.get("reason", "Dashboard WS Kill Switch")))
             elif action == "reset_kill_switch":
-                ledger = hub.get_ledger(market)
-                ledger.reset_kill_switch()
-                ledger.auto_trade_enabled = True
+                await kill_switch(KillSwitchRequest(market=market, action="reset"))
             elif action == "close_position" and msg.get("symbol"):
                 sym = str(msg["symbol"]).upper()
                 ledger = hub.get_ledger(market)
                 px = ledger.last_prices.get(sym, 0.0)
-                prev_pos = ledger.positions.get(sym)
                 if px > 0:
                     tr = ledger.close_position(sym, px, reason="MANUAL_CLOSE")
                     if tr is not None:
                         hub.persist_trade(market, tr)
-                        if prev_pos is not None:
-                            hub.delete_persisted_position(market, prev_pos.id)
-            await websocket.send_text(json.dumps(hub.build_payload(market)))
+            await client.send(lambda: hub.build_payload(market))
     except WebSocketDisconnect:
         pass
     finally:
-        clients.discard(websocket)
+        clients.discard(client)
 
 
 @app.websocket("/ws")

@@ -23,7 +23,8 @@ export const AnalyticsWidget = () => {
             <div className="panel-header">
                 <span className="panel-title">Session Stats</span>
                 <span className={`pill ${stats.canTrade ? 'pill-success' : 'pill-warning'}`}>
-                    {stats.canTrade ? 'Ready' : 'Halted'}
+                    {stats.killSwitchActive ? 'Halted' : stats.autoTradeEnabled === null ? 'Offline'
+                        : !stats.autoTradeEnabled ? 'Paused' : stats.canTrade ? 'Ready' : 'Monitoring'}
                 </span>
             </div>
 

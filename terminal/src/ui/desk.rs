@@ -401,6 +401,22 @@ pub(super) fn risk(f: &mut Frame, p: Palette, a: Rect, app: &App) {
     }
 }
 
+fn fill_time(value: &str) -> &str {
+    value
+        .rsplit(['T', ' '])
+        .next()
+        .and_then(|v| v.get(..8))
+        .unwrap_or("—")
+}
+
+fn origin(source: &str) -> &str {
+    match source {
+        "auto" => "AUTO",
+        "manual" => "MANUAL",
+        _ => "UNKNOWN",
+    }
+}
+
 fn positions(f: &mut Frame, p: Palette, area: Rect, app: &App) {
     let expanded = app.overlay == Some(Overlay::Ledger);
     let count = app.feed.as_ref().map_or(0, Snapshot::position_count);
@@ -432,7 +448,7 @@ fn positions(f: &mut Frame, p: Palette, area: Rect, app: &App) {
         return;
     }
     let selected = app.scroll.min(count - 1);
-    let limit = (a.height.saturating_sub(1 + u16::from(expanded && !stops))) as usize;
+    let limit = (a.height.saturating_sub(1 + u16::from(expanded))) as usize;
     let first = (selected + 1).saturating_sub(limit);
     let positions = feed
         .coins
@@ -445,19 +461,27 @@ fn positions(f: &mut Frame, p: Palette, area: Rect, app: &App) {
                 Rect::new(a.x, a.y + row, a.width, 1),
                 Style::new().bg(p.strip),
             );
-            if !stops {
-                line(
-                    f,
-                    a,
-                    a.height.saturating_sub(1),
-                    format!(
-                        "Stop {}    Target {}",
-                        px(pos.stop_loss),
-                        px(pos.take_profit)
-                    )
-                    .fg(p.gold),
-                );
-            }
+            let protection = if stops {
+                String::new()
+            } else {
+                format!(
+                    "Stop {}  Target {}  ",
+                    px(pos.stop_loss),
+                    px(pos.take_profit)
+                )
+            };
+            line(
+                f,
+                a,
+                a.height.saturating_sub(1),
+                format!(
+                    "{protection}{}  {}  {} bars",
+                    origin(&pos.source),
+                    fill_time(&pos.entry_time),
+                    pos.bars_held
+                )
+                .fg(p.gold),
+            );
         }
         let mut prefix = format!("{sym:<10} {:<5} {:>9}", pos.side, qty(pos.size));
         if wide {
@@ -505,9 +529,7 @@ fn trades(f: &mut Frame, p: Palette, area: Rect, app: &App) {
         return;
     }
     let selected = app.scroll.min(count - 1);
-    let limit = (a
-        .height
-        .saturating_sub(1 + u16::from(expanded && a.width < 98))) as usize;
+    let limit = (a.height.saturating_sub(1 + if expanded { 2 } else { 0 })) as usize;
     let first = (selected + 1).saturating_sub(limit);
     for (i, tr) in s.trades.iter().enumerate().skip(first).take(limit) {
         let row = (i - first + 1) as u16;
@@ -536,6 +558,23 @@ fn trades(f: &mut Frame, p: Palette, area: Rect, app: &App) {
                     Rect::new(a.x, a.y + row, a.width, 1),
                     Style::new().bg(p.strip),
                 );
+                let bars = if tr.source == "unknown" || tr.source.is_empty() {
+                    String::new()
+                } else {
+                    format!("  {} bars", tr.bars_held)
+                };
+                line(
+                    f,
+                    a,
+                    a.height.saturating_sub(2),
+                    format!(
+                        "{}  {} → {} UTC{bars}",
+                        origin(&tr.source),
+                        fill_time(&tr.entry_time),
+                        fill_time(&tr.time)
+                    )
+                    .fg(p.text),
+                );
                 if a.width < 98 {
                     let size = if show_qty {
                         String::new()
@@ -547,6 +586,18 @@ fn trades(f: &mut Frame, p: Palette, area: Rect, app: &App) {
                         a,
                         a.height.saturating_sub(1),
                         format!("{size}Fees {:.2}    {}", tr.fees, tr.reason).fg(p.gold),
+                    );
+                } else {
+                    let reason = if tr.entry_reason.is_empty() {
+                        "Unavailable"
+                    } else {
+                        &tr.entry_reason
+                    };
+                    line(
+                        f,
+                        a,
+                        a.height.saturating_sub(1),
+                        format!("Entry · {reason}").fg(p.gold),
                     );
                 }
             }

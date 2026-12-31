@@ -34,20 +34,28 @@ export const useWebSocket = (url) => {
             wsRef.current.close();
         }
 
-        const ws = new WebSocket(currentUrlRef.current);
+        const endpoint = new URL(currentUrlRef.current);
+        endpoint.searchParams.set('stream', 'delta');
+        const ws = new WebSocket(endpoint);
         wsRef.current = ws;
-
-        ws.onopen = () => {
-            dispatch(setConnected(true));
-            reconnectAttempts.current = 0;
-            console.log('✅ WebSocket connected to:', currentUrlRef.current);
+        let initialized = false;
+        let watchdog;
+        const expectFrame = () => {
+            clearTimeout(watchdog);
+            watchdog = setTimeout(() => {
+                if (wsRef.current !== ws) return;
+                dispatch(setConnected(false));
+                ws.close();
+            }, 10000);
         };
+        expectFrame();
 
         ws.onclose = () => {
-            dispatch(setConnected(false));
+            clearTimeout(watchdog);
 
             // Only reconnect if we're still supposed to be connected to this URL
             if (wsRef.current === ws) {
+                dispatch(setConnected(false));
                 const delay = Math.min(1000 * Math.pow(2, reconnectAttempts.current), 30000);
                 reconnectAttempts.current += 1;
                 console.log(`🔄 WebSocket disconnected. Reconnecting in ${delay / 1000}s...`);
@@ -60,11 +68,19 @@ export const useWebSocket = (url) => {
         };
 
         ws.onmessage = (event) => {
+            if (wsRef.current !== ws || ws.readyState !== WebSocket.OPEN) return;
             try {
                 const payload = JSON.parse(event.data);
+                if (!initialized && payload.delta) throw new Error('Missing full dashboard snapshot');
                 dispatch(updateFromWebSocket(payload));
+                initialized = true;
+                reconnectAttempts.current = 0;
+                expectFrame();
             } catch (e) {
                 console.error('Failed to parse WebSocket message:', e);
+                // A dropped delta invalidates the local history. Reconnect for a new baseline.
+                dispatch(setConnected(false));
+                ws.close();
             }
         };
     }, [dispatch]);

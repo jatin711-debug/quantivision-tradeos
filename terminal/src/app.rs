@@ -25,16 +25,36 @@ pub enum View {
     Backtest,
     Alpaca,
     Gpu,
+    #[value(alias = "auto")]
+    Automation,
 }
 
-pub const VIEWS: [View; 6] = [
+pub const VIEWS: [View; 7] = [
     View::Desk,
     View::Markets,
     View::Depth,
     View::Backtest,
     View::Alpaca,
     View::Gpu,
+    View::Automation,
 ];
+
+/// Rendering and mouse hit-testing share the exact same tab labels.
+pub fn navigation(width: u16) -> (&'static str, [&'static str; 7], bool) {
+    let brand = if width < 108 {
+        " QV "
+    } else {
+        " QUANTIVISION "
+    };
+    let names = if width < 84 {
+        ["Dsk", "Mkt", "L2", "Lab", "Alp", "GPU", "Auto"]
+    } else {
+        [
+            "Desk", "Markets", "Depth", "Backtest", "Alpaca", "GPU", "Auto",
+        ]
+    };
+    (brand, names, width >= 120)
+}
 
 impl View {
     pub fn parse_days(self, input: &str) -> Result<u16, String> {
@@ -84,6 +104,7 @@ impl<T> Load<T> {
 
 pub struct App {
     pub demo: bool,
+    persist_preferences: bool,
     pub trade_enabled: bool,
     pub alpaca_paper: bool,
     pub theme: ThemeKind,
@@ -141,6 +162,7 @@ impl App {
         lab.chart.days = 90;
         let mut app = Self {
             demo,
+            persist_preferences: false,
             trade_enabled: false,
             alpaca_paper: false,
             theme: ThemeKind::Noir,
@@ -230,6 +252,9 @@ impl App {
     }
 
     pub fn load_user_config(&mut self) {
+        // Only the interactive client opens a preferences session. Tests,
+        // demos and snapshots must never overwrite a user's saved alerts.
+        self.persist_preferences = !self.demo && !cfg!(test);
         let Some(path) = Self::config_path() else {
             return;
         };
@@ -250,7 +275,7 @@ impl App {
     }
 
     pub fn save_user_config(&self) {
-        if self.demo {
+        if !self.persist_preferences {
             return;
         }
         let Some(path) = Self::config_path() else {
@@ -544,12 +569,24 @@ impl App {
 
     pub fn apply(&mut self, update: Update) {
         match update {
-            Update::Feed(feed) if feed.market_type == self.key.market => {
+            Update::Feed(mut feed) if feed.market_type == self.key.market => {
+                let quote_changed = !feed.delta || feed.coins.contains_key(&self.key.symbol);
+                if feed.delta {
+                    let Some(previous) = self.feed.take() else {
+                        self.feed_error = Some("Missing initial feed snapshot".into());
+                        self.refresh();
+                        return;
+                    };
+                    feed.merge_delta(previous);
+                }
                 let reconnect = self.feed_error.take().is_some();
                 self.last_snapshot = Some(Instant::now());
                 self.feed = Some(feed);
                 self.evaluate_alerts();
-                if !self.demo && self.view == View::Desk {
+                if !self.demo
+                    && self.view == View::Desk
+                    && (quote_changed || reconnect || self.history_error.is_some())
+                {
                     self.sync_desk(reconnect);
                 }
             }
@@ -771,7 +808,9 @@ impl App {
                 self.subscribe_depth();
             }
             View::Desk if !self.loading_history => self.load_history(true),
-            View::Markets if !self.demo => self.request(Request::Feed(self.key.market)),
+            View::Markets | View::Automation if !self.demo => {
+                self.request(Request::Feed(self.key.market))
+            }
             _ => {}
         }
     }
@@ -935,6 +974,65 @@ impl App {
         Ok(())
     }
 
+    fn paper_command(&mut self, args: &[&str]) -> Result<(), String> {
+        if args.is_empty() {
+            self.switch_view(View::Automation);
+            return Ok(());
+        }
+        if !self.trade_enabled || self.demo {
+            return Err("Read-only · connect with --trade to edit local paper automation".into());
+        }
+        let feed = self
+            .feed
+            .as_ref()
+            .filter(|s| {
+                s.automation.is_some()
+                    && self.feed_error.is_none()
+                    && self
+                        .last_snapshot
+                        .is_some_and(|t| t.elapsed().as_secs() <= 4)
+            })
+            .ok_or("Waiting for confirmed automation settings")?;
+        let change = match args {
+            ["on" | "resume"] if feed.kill_switch_active => {
+                return Err("Local kill switch active".into());
+            }
+            ["on" | "resume"] => PaperChange::Entries(true),
+            ["off" | "pause"] => PaperChange::Entries(false),
+            ["tf", "1m"] if self.key.market == Market::Stocks => {
+                return Err("Use 5m or 15m for stocks".into());
+            }
+            ["tf", tf @ ("1m" | "5m" | "15m")] => PaperChange::Interval(tf.to_string()),
+            [
+                "filter",
+                mode @ ("adaptive" | "range" | "trend" | "breakout"),
+            ] => PaperChange::Filter(mode.to_string()),
+            ["risk", value] => {
+                let bps = value
+                    .trim_end_matches('%')
+                    .parse::<f64>()
+                    .unwrap_or_default()
+                    * 100.;
+                if !(1.0..=100.0).contains(&bps.round()) || (bps - bps.round()).abs() > 1e-8 {
+                    return Err("Use 0.01–1.00 percent, e.g. /auto risk 0.25".into());
+                }
+                PaperChange::RiskBps(bps.round() as u16)
+            }
+            _ => {
+                return Err(
+                    "Use auto on|off, auto tf 5m, auto filter trend or auto risk 0.25".into(),
+                );
+            }
+        };
+        if !matches!(change, PaperChange::Entries(_)) && feed.auto_trade_enabled {
+            return Err("Pause local entries with /auto off before changing settings".into());
+        }
+        self.queue_trade_confirmation(TradeAction::Automation {
+            market: self.key.market,
+            change,
+        })
+    }
+
     pub fn execute(&mut self, input: &str) -> Result<(), String> {
         let input = input.to_ascii_lowercase();
         let words: Vec<_> = input.split_whitespace().collect();
@@ -946,6 +1044,7 @@ impl App {
             ["depth" | "book" | "l2"] => self.switch_view(View::Depth),
             ["alpaca"] => self.switch_view(View::Alpaca),
             ["gpu" | "telemetry" | "boot"] => self.switch_view(View::Gpu),
+            ["auto" | "automation", args @ ..] => self.paper_command(args)?,
             ["risk"] => self.overlay = Some(Overlay::Risk),
             ["alerts"] => self.overlay = Some(Overlay::Alerts),
             ["alert", args @ ..] => self.alert_command(args)?,
@@ -1218,14 +1317,14 @@ impl App {
         match mouse.kind {
             MouseEventKind::ScrollUp => match self.view {
                 View::Desk => self.zoom = (self.zoom + 1).min(3),
-                View::Markets | View::Alpaca | View::Depth => {
+                View::Markets | View::Alpaca | View::Depth | View::Automation => {
                     let _ = self.move_selection(-1);
                 }
                 _ => {}
             },
             MouseEventKind::ScrollDown => match self.view {
                 View::Desk => self.zoom = (self.zoom - 1).max(-5),
-                View::Markets | View::Alpaca | View::Depth => {
+                View::Markets | View::Alpaca | View::Depth | View::Automation => {
                     let _ = self.move_selection(1);
                 }
                 _ => {}
@@ -1235,14 +1334,8 @@ impl App {
                 let y = mouse.row;
                 // Row 0: Header tabs click detection (must match ui::header layout)
                 if y == area.y {
-                    let brand_w: u16 = if area.width < 92 { 4 } else { 14 };
-                    let mut cursor = area.x + brand_w;
-                    let names: [&str; 6] = if area.width < 78 {
-                        ["Dsk", "Mkt", "L2", "Lab", "Alp", "GPU"]
-                    } else {
-                        ["Desk", "Markets", "Depth", "Backtest", "Alpaca", "GPU"]
-                    };
-                    let bracketed = area.width >= 108;
+                    let (brand, names, bracketed) = navigation(area.width);
+                    let mut cursor = area.x + brand.len() as u16;
                     for (i, name) in names.iter().enumerate() {
                         let w = if bracketed {
                             (name.len() + 6) as u16
@@ -1422,6 +1515,21 @@ impl App {
             Char('4') | F(4) => self.switch_view(View::Backtest),
             Char('5') | F(5) => self.switch_view(View::Alpaca),
             Char('6') | F(6) => self.switch_view(View::Gpu),
+            Char('7') | F(7) => self.switch_view(View::Automation),
+            Char(' ') if self.view == View::Automation => {
+                let enabled = self.feed.as_ref().is_some_and(|s| s.auto_trade_enabled);
+                self.paper_command(&[if enabled { "off" } else { "on" }])?;
+            }
+            PageDown | PageUp if self.view == View::Automation => {
+                let last = self
+                    .feed
+                    .as_ref()
+                    .map_or(0, |s| s.decisions.len().saturating_sub(1));
+                self.scroll = self
+                    .scroll
+                    .saturating_add_signed(if key.code == PageDown { 1 } else { -1 })
+                    .min(last);
+            }
             Tab | BackTab => {
                 let i = VIEWS.iter().position(|v| v == &self.view).unwrap();
                 let delta = if key.code == Tab { 1 } else { VIEWS.len() - 1 };
@@ -1434,7 +1542,9 @@ impl App {
                 self.notice = format!("Theme · {}", self.theme.name().to_ascii_uppercase());
             }
             Char('A') => self.overlay = Some(Overlay::Alerts),
-            Enter if self.view == View::Markets => self.switch_view(View::Desk),
+            Enter if matches!(self.view, View::Markets | View::Automation) => {
+                self.switch_view(View::Desk)
+            }
             Enter if self.view == View::Alpaca => self.inspect_account(),
             Enter if self.view == View::Gpu => self.inspect_boot(),
             Up | Char('k') => self.move_selection(-1)?,

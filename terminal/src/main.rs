@@ -53,7 +53,7 @@ struct Args {
     /// Use fixed examples offline. No HTTP or WebSocket connections.
     #[arg(long)]
     demo: bool,
-    /// Opt-in execution mode. Unlocks Buy/Short/Close/Kill Switch with 2-step confirmation.
+    /// Opt in to manual trades, local automation settings and halts with confirmation.
     #[arg(long)]
     trade: bool,
     /// Color theme: noir (black & silver), slate (dark), or amber (Bloomberg).
@@ -194,7 +194,7 @@ async fn load_snapshot(app: &mut App, network: &mut Network) -> Result<()> {
                         && !app.loading_history
                         && !matches!(app.forecast, Load::Loading)
                 }
-                View::Markets | View::Depth => app.feed.is_some(),
+                View::Markets | View::Depth | View::Automation => app.feed.is_some(),
             };
             if ready {
                 return Ok(());

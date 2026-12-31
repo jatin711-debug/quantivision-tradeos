@@ -24,7 +24,7 @@ import { selectViewTimeframe, setViewTimeframe, selectTimeframes } from '../../s
 
 const API_BASE = 'http://localhost:8000';
 
-export const SettingsView = ({ sendMessage }) => {
+export const SettingsView = ({ onViewChange }) => {
     const dispatch = useDispatch();
     const theme = useSelector(selectTheme);
     const stats = useSelector(selectGlobalStats);
@@ -177,14 +177,15 @@ export const SettingsView = ({ sendMessage }) => {
                         <div>
                             <div className="text-xs font-medium">Paper Auto-Execution</div>
                             <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                                Allow AdaptiveRegimeStrategy to open paper fills on bar close
+                                Review local entries, signal rules and risk per trade
                             </div>
                         </div>
                         <button
-                            onClick={() => sendMessage?.({ action: 'toggle_auto_trade' })}
+                            onClick={() => onViewChange('automation')}
                             className={`btn py-1 text-xs ${stats.autoTradeEnabled ? 'btn-success' : 'btn-ghost'}`}
                         >
-                            {stats.autoTradeEnabled ? 'Enabled' : 'Paused'}
+                            {stats.autoTradeEnabled === null ? 'Offline' : stats.killSwitchActive ? 'Halted'
+                                : stats.autoTradeEnabled ? 'Enabled · Manage' : 'Paused · Manage'}
                         </button>
                     </div>
                 </div>

@@ -636,20 +636,31 @@ export const ChartSection = () => {
             last.timestamp >= prev.lastTs;
 
         if (isIncrementalTick) {
-            candleSeriesRef.current.update({
-                time: last.timestamp,
-                open: last.open,
-                high: last.high,
-                low: last.low,
-                close: last.close,
-            });
-            lineSeriesRef.current?.update({ time: last.timestamp, value: last.close });
-            areaSeriesRef.current?.update({ time: last.timestamp, value: last.close });
-            volumeSeriesRef.current.update({
-                time: last.timestamp,
-                value: last.volume || 0,
-                color: last.close >= last.open ? 'rgba(16, 185, 129, 0.25)' : 'rgba(244, 63, 94, 0.25)',
-            });
+            const pushBar = (bar) => {
+                candleSeriesRef.current.update({
+                    time: bar.timestamp,
+                    open: bar.open,
+                    high: bar.high,
+                    low: bar.low,
+                    close: bar.close,
+                });
+                lineSeriesRef.current?.update({ time: bar.timestamp, value: bar.close });
+                areaSeriesRef.current?.update({ time: bar.timestamp, value: bar.close });
+                volumeSeriesRef.current.update({
+                    time: bar.timestamp,
+                    value: bar.volume || 0,
+                    color: bar.close >= bar.open ? 'rgba(16, 185, 129, 0.25)' : 'rgba(244, 63, 94, 0.25)',
+                });
+            };
+            // A delta frame can deliver both the final close of the prior forming
+            // candle and the opening tick of the next one. Finalize the prior bar first.
+            if (chartCandles.length === prev.count + 1) {
+                const finalized = chartCandles[chartCandles.length - 2];
+                if (finalized && finalized.timestamp === prev.lastTs) {
+                    pushBar(finalized);
+                }
+            }
+            pushBar(last);
             renderedSeriesMetaRef.current = {
                 key: historyKey,
                 count: chartCandles.length,

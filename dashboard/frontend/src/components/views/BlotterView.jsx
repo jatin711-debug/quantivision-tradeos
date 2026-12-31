@@ -19,15 +19,32 @@ export const BlotterView = () => {
         return (rawTrades || [])
             .map(normalizeTrade)
             .filter((t) => (sideFilter === 'ALL' ? true : t.side === sideFilter))
-            .filter((t) => !q || t.symbol.toLowerCase().includes(q) || t.reason.toLowerCase().includes(q));
+            .filter((t) =>
+                !q ||
+                t.symbol.toLowerCase().includes(q) ||
+                t.reason.toLowerCase().includes(q) ||
+                t.entryReason.toLowerCase().includes(q) ||
+                t.source.toLowerCase().includes(q)
+            );
     }, [rawTrades, sideFilter, query]);
 
+    const fmtUtc = (val) => (val ? String(val).replace('T', ' ').slice(0, 19) : '—');
+
+    const csvCell = (val) => {
+        const s = String(val ?? '');
+        return /[",\n]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
+    };
+
     const exportCsv = () => {
-        const headers = ['ID', 'Time', 'Symbol', 'Side', 'Qty', 'Entry', 'Exit', 'GrossPnL', 'Fee', 'NetPnL', 'Reason'];
+        const headers = [
+            'ID', 'Source', 'EntryUTC', 'ExitUTC', 'BarsHeld',
+            'Symbol', 'Side', 'Qty', 'Entry', 'Exit', 'GrossPnL', 'Fee', 'NetPnL', 'EntryReason', 'ExitReason',
+        ];
         const rows = trades.map((t) => [
-            t.id, t.time, t.symbol, t.side, t.size, t.entryPrice, t.exitPrice, t.grossPnl, t.fee, t.netPnl, t.reason,
+            t.id, t.source, t.entryTime, t.time, t.source === 'unknown' ? '' : t.barsHeld,
+            t.symbol, t.side, t.size, t.entryPrice, t.exitPrice, t.grossPnl, t.fee, t.netPnl, t.entryReason, t.reason,
         ]);
-        const csv = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
+        const csv = [headers.join(','), ...rows.map((r) => r.map(csvCell).join(','))].join('\n');
         const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -109,9 +126,12 @@ export const BlotterView = () => {
                 <table className="data-table">
                     <thead>
                         <tr>
-                            <th>Timestamp</th>
+                            <th>Entry UTC</th>
+                            <th>Exit UTC</th>
+                            <th>Source</th>
                             <th>Symbol</th>
                             <th>Side</th>
+                            <th className="text-right">Held</th>
                             <th className="text-right">Qty</th>
                             <th className="text-right">Entry</th>
                             <th className="text-right">Exit</th>
@@ -124,10 +144,18 @@ export const BlotterView = () => {
                     <tbody>
                         {trades.map((tr) => {
                             const isLong = tr.side === 'LONG' || tr.side === 'BUY';
+                            const src = tr.source || 'unknown';
+                            const srcPill = src === 'auto' ? 'pill-primary' : src === 'manual' ? 'pill-warning' : 'pill-neutral';
                             return (
                                 <tr key={tr.id}>
                                     <td className="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                                        {String(tr.time).replace('T', ' ').slice(0, 19) || '--'}
+                                        {fmtUtc(tr.entryTime)}
+                                    </td>
+                                    <td className="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                        {fmtUtc(tr.time)}
+                                    </td>
+                                    <td>
+                                        <span className={`pill ${srcPill}`}>{src}</span>
                                     </td>
                                     <td className="font-mono font-semibold">{tr.symbol}</td>
                                     <td>
@@ -135,6 +163,9 @@ export const BlotterView = () => {
                                             {isLong ? <ArrowUpRight className="w-3 h-3" /> : <ArrowDownRight className="w-3 h-3" />}
                                             {tr.side}
                                         </span>
+                                    </td>
+                                    <td className="text-right font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                        {src === 'unknown' ? '—' : `${tr.barsHeld}b`}
                                     </td>
                                     <td className="text-right font-mono">{tr.size.toFixed(4)}</td>
                                     <td className="text-right font-mono">{formatPrice(tr.entryPrice)}</td>
@@ -149,14 +180,21 @@ export const BlotterView = () => {
                                         {formatSignedCurrency(tr.netPnl)}
                                     </td>
                                     <td>
-                                        <span className="pill pill-neutral">{tr.reason}</span>
+                                        <div className="flex flex-col gap-0.5">
+                                            <span className="pill pill-neutral w-fit">{tr.reason}</span>
+                                            {tr.entryReason && (
+                                                <span className="text-[10px]" style={{ color: 'var(--text-muted)', whiteSpace: 'normal' }}>
+                                                    {tr.entryReason}
+                                                </span>
+                                            )}
+                                        </div>
                                     </td>
                                 </tr>
                             );
                         })}
                         {trades.length === 0 && (
                             <tr>
-                                <td colSpan="10" className="text-center py-10 text-xs" style={{ color: 'var(--text-muted)' }}>
+                                <td colSpan="13" className="text-center py-10 text-xs" style={{ color: 'var(--text-muted)' }}>
                                     No closed trades recorded yet in this session.
                                 </td>
                             </tr>

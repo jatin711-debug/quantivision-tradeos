@@ -40,7 +40,9 @@
 
 ### Native Rust terminal
 
-![QuantiVision's offline AAPL demo with 15-minute candlesticks, 9- and 21-bar moving averages, six hours of forecast bands, risk limits and the simulated ledger](terminal/docs/desk.png)
+![QuantiVision Rust terminal Desk with 7 tabs, 15-minute candlesticks, EMA 9/21 overlays, entry/stop levels, 6-hour forecast bands, risk limits and simulated ledger](terminal/docs/desk.png)
+
+![QuantiVision Rust terminal Paper Automation monitor with next candle-close countdown, rule-by-rule checks and decision history](terminal/docs/auto.png)
 
 **Try this view** from the repository root with Rust 1.88+ and Cargo. The demo uses fixed sample data and runs without Python, a GPU, broker credentials or a dashboard server.
 
@@ -52,12 +54,15 @@ Press `c` for candlesticks and `e` for the moving averages shown above. Use `←
 
 | View | What you can do |
 |---|---|
-| `1` Desk | Switch markets with `m`, toggle forecasts with `f` and inspect the simulated ledger with `p`. |
-| `2` Markets | Select a ticker with `↑` or `↓` and press `Enter` to open its chart. |
-| `3` Backtest | Choose a strategy with `a`, set the interval and lookback with `t` and `d`, then press `Enter` to run. |
-| `4` Alpaca | Inspect the configured account, positions and open orders. Press `r` to refresh. |
+| `1` Desk | Switch markets with `m`, toggle candlesticks (`c`), EMAs (`e`), Fibonacci (`i`), overlays (`v`), forecasts (`f`), 2×2 grid (`g`), and inspect the simulated ledger (`p`). |
+| `2` Markets | Sort with `o`, select a ticker with `↑` or `↓`, and press `Enter` to open its chart. |
+| `3` Depth | Live native Rust Binance L2 orderbook ladder, OFI imbalance meter, and trade tape. |
+| `4` Backtest | Run single-asset or multi-asset portfolio backtests (`a`, `P`, `t`, `d`, `Enter`). |
+| `5` Alpaca | Inspect the configured account, positions, and open orders (`r` to refresh). |
+| `6` GPU | Live CUDA device, VRAM utilization, and Chronos-3 / TimesFM 3.0 residency telemetry. |
+| `7` Auto | Paper automation monitor with next candle-close countdown, rule checks, decision history, and confirmed local paper controls (`--trade`). |
 
-The Rust client is **read-only**. The Desk shows the server's simulated ledger. The Alpaca view labels the configured paper or live account. The client cannot submit orders or change the server's trading settings.
+The Rust client is **read-only by default**. Launch explicitly with `--trade` to unlock 2-step confirmed manual orders, kill-switch actions, and local paper automation settings. Paper automation defaults to paused on fresh setups and never routes orders to a live broker.
 
 Press `/` to enter commands such as `stocks NVDA`, `tf 1h 30d` or `fc ensemble`. See the [terminal guide](terminal/README.md) for shortcuts, data freshness, forecast fallbacks and plain-text snapshots.
 
@@ -241,9 +246,15 @@ python3 nautilus_cli.py live-alpaca --symbols AAPL MSFT NVDA AMZN GOOGL META AMD
 ## Terminal & Drawing Suite
 
 ### Web dashboard views (`dashboard/frontend/`)
+
+![QuantiVision React Web Trading Terminal with live BTCUSDT 15-minute candlesticks, Fibonacci & drawing toolbar, live ticker strip and collapsible execution blotter](dashboard/docs/web-terminal.png)
+
+![QuantiVision React Web Paper Automation monitor with local simulator controls, monitored symbols table, rule checks and decision history](dashboard/docs/web-automation.png)
+
 - **Trading Terminal**: Live ticker strip (`+ Add Pair/Ticker`), clean `O(1)` incremental candlestick/area/line chart (`1m/5m/15m/1h/4h/1d` × `1D–1Y` + custom days with 45s client LRU cache), opt-in indicator overlays (off by default), `RSI` / `MACD` / `Squeeze` oscillators, **AI Forecast** cone, collapsible bottom blotter, Risk Kill Switch, and dual **Local Sim / Alpaca Paper** Order Ticket.
+- **Paper Automation**: Dedicated local paper simulator monitor with explicit pause/enable confirmation, Adaptive Regime filters (`All regimes`, `Trend only`, `Range only`, `Breakout`), signal timeframe (`1m`/`5m`/`15m`), risk-per-trade %, next candle-close countdown, rule-by-rule checks, and session decision history.
 - **Backtest & ML Lab**: Single-asset and cross-sectional multi-asset portfolio backtests + purged walk-forward ML with equity curves and per-symbol attribution.
-- **Markets Screener**, **Positions & Risk**, **Execution Blotter** (with CSV export), **Analytics & 24-Metric Telemetry**, **Brokers & Settings** (with **Black & Silver / Slate / Light** theme picker), and global **`Ctrl+K` Command Palette**.
+- **Markets Screener**, **Positions & Risk**, **Execution Blotter** (with trade provenance, entry/exit UTC, bars held, and CSV export), **Analytics & 24-Metric Telemetry**, **Brokers & Settings** (with **Black & Silver / Slate / Light** theme picker), and global **`Ctrl+K` Command Palette**.
 
 ### Web chart drawing and Fibonacci tools
 Implemented via Lightweight Charts v5 `ISeriesPrimitive` Canvas2D rendering ([`drawingPrimitives.js`](dashboard/frontend/src/components/chart/drawingPrimitives.js), [`DrawingToolbar.jsx`](dashboard/frontend/src/components/chart/DrawingToolbar.jsx)) with per-symbol `localStorage` persistence:

@@ -84,4 +84,8 @@ export const normalizeTrade = (t) => ({
     netPnl: Number(t.pnl ?? t.net_pnl ?? 0),
     reason: t.reason || 'SIGNAL',
     time: t.time || t.exit_time || t.timestamp || '',
+    entryTime: t.entry_time || '',
+    entryReason: t.entry_reason || '',
+    source: t.source || 'unknown',
+    barsHeld: Number(t.bars_held ?? 0),
 });

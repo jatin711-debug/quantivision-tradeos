@@ -78,7 +78,13 @@ export const PositionsPanel = ({ sendMessage, compact = true }) => {
                                         className="cursor-pointer"
                                         style={isActive ? { background: 'var(--bg-active)' } : undefined}
                                     >
-                                        <td className="font-mono font-semibold">{pos.symbol}</td>
+                                        <td className="font-mono font-semibold">
+                                            <div>{pos.symbol}</div>
+                                            <div className="text-[10px] font-normal" style={{ color: 'var(--text-muted)' }}>
+                                                {String(pos.source || 'unknown').toUpperCase()}
+                                                {pos.source && pos.source !== 'unknown' ? ` · ${pos.bars_held ?? 0}/96b` : ''}
+                                            </div>
+                                        </td>
                                         <td>
                                             <span className={`pill ${isLong ? 'pill-success' : 'pill-danger'}`}>
                                                 {pos.side}

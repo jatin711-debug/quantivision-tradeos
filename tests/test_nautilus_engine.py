@@ -207,7 +207,9 @@ def test_parquet_catalog_roundtrip(tmp_path: Path):
     catalog = MarketDataCatalog(root_path=tmp_path)
     df = generate_synthetic_ohlcv(n_bars=120, start_price=150.0, timeframe="15m", seed=3)
     catalog.save_ohlcv(df, AssetClassType.EQUITIES, "MSFT", "15m")
-    reloaded = catalog.load_ohlcv(AssetClassType.EQUITIES, "MSFT", "15m", limit=120)
+    # The generated fixture spans just over one day. Requesting a year here
+    # would deliberately miss the cache and replace our fixture with Yahoo data.
+    reloaded = catalog.load_ohlcv(AssetClassType.EQUITIES, "MSFT", "15m", limit=120, days=1)
     assert len(reloaded) == len(df)
 
     inst, bar_type, bars = catalog.write_to_nautilus_catalog(df, AssetClassType.EQUITIES, "MSFT", "15m")

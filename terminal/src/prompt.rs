@@ -9,6 +9,8 @@ const COMMANDS: &[&str] = &[
     "portfolio",
     "alpaca",
     "gpu",
+    "auto",
+    "automation",
     "crypto",
     "stocks",
     "symbol",

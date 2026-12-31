@@ -13,8 +13,9 @@ Provides two production paths using the EXACT same strategies & StreamingFeature
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from uuid import uuid4
 from typing import Any, Dict, List, Optional
 
 from nautilus_trader.adapters.binance.common.enums import BinanceAccountType
@@ -141,6 +142,8 @@ class PaperPosition:
     trailing_active: bool = False
     bars_held: int = 0
     reason: str = ""
+    source: str = "unknown"
+    entry_bar_ns: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -155,6 +158,8 @@ class PaperPosition:
             "unrealized_pnl": round(self.unrealized_pnl, 2),
             "trailing_active": self.trailing_active,
             "reason": self.reason,
+            "source": self.source,
+            "bars_held": self.bars_held,
         }
 
 
@@ -171,6 +176,10 @@ class PaperTrade:
     net_pnl: float
     reason: str
     timestamp: str
+    entry_time: str = ""
+    entry_reason: str = ""
+    source: str = "unknown"
+    bars_held: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -185,6 +194,11 @@ class PaperTrade:
             "pnl": round(self.net_pnl, 2),
             "reason": self.reason,
             "time": self.timestamp,
+            "exit_time": self.timestamp,
+            "entry_time": self.entry_time,
+            "entry_reason": self.entry_reason,
+            "source": self.source,
+            "bars_held": self.bars_held,
         }
 
 
@@ -213,6 +227,7 @@ class PaperExecutionLedger:
         self.peak_equity = initial_capital
         self.day_start_equity = initial_capital
         self.risk = risk or RiskGuardrailConfig()
+        self.auto_risk_per_trade_pct = self.risk.risk_per_trade_pct
         self.costs = costs or (CRYPTO_FUTURES_COSTS if asset_class == AssetClassType.CRYPTO else US_EQUITIES_COSTS)
         self.allow_shorting = allow_shorting
 
@@ -229,8 +244,10 @@ class PaperExecutionLedger:
         self.cooldown_bars: Dict[str, int] = {}
         self.kill_switch_active: bool = False
         self.kill_switch_reason: str = ""
-        self.auto_trade_enabled: bool = True
-        self._pos_seq: int = 0
+        self.auto_trade_enabled: bool = False
+        self.last_quote_ns: Dict[str, int] = {}
+        self.last_exit_ns: Dict[str, int] = {}
+        self.last_block: Dict[str, str] = {}
         self._current_day: str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     def get_engine(self, symbol: str) -> StreamingFeatureEngine:
@@ -274,6 +291,7 @@ class PaperExecutionLedger:
     def reset_kill_switch(self) -> None:
         self.kill_switch_active = False
         self.kill_switch_reason = ""
+        self.auto_trade_enabled = False
         self.consecutive_losses = 0
         self.cooldown_bars.clear()
 
@@ -297,6 +315,24 @@ class PaperExecutionLedger:
         elif -self.daily_pnl_pct() >= self.risk.max_daily_loss_pct and not self.kill_switch_active:
             self.trigger_kill_switch(f"Daily loss {-self.daily_pnl_pct():.2%} >= {self.risk.max_daily_loss_pct:.2%}")
 
+    def on_quote(self, symbol: str, price: float, ts_ns: int) -> bool:
+        """Mark positions and protect them intrabar without committing a candle.
+
+        An exchange's cumulative high/low can predate a manual entry or a
+        trailing stop. Use the current price here and the range on bar close.
+        """
+        sym = symbol.upper()
+        last = self.last_snapshots.get(sym)
+        if (last and ts_ns <= last.ts_ns) or ts_ns < self.last_quote_ns.get(sym, 0):
+            return False
+        self.last_quote_ns[sym] = ts_ns
+        self.last_prices[sym] = price
+        if sym in self.positions:
+            atr = last.atr_14 if last else price * 0.001
+            self._manage_open_position(sym, price, price, price, atr, completed=False)
+            self._check_risk_guardrails()
+        return True
+
     def on_bar(
         self,
         symbol: str,
@@ -307,29 +343,66 @@ class PaperExecutionLedger:
         volume: float,
         ts_ns: int,
         evaluate_fn=None,
+        *,
+        history_only: bool = False,
+        signal_snapshot: Optional[FeatureSnapshot] = None,
     ) -> Dict[str, Any]:
-        """Process a completed bar through compiled O(1) indicators, risk, and paper matching."""
+        """Commit a completed candle exactly once. History only seeds indicators."""
         sym = symbol.upper()
-        self.last_prices[sym] = close
+        last = self.last_snapshots.get(sym)
+        decision = SignalDecision(direction=0, confidence=0.0, stop_atr_mult=2.0, tp_atr_mult=3.0)
+        if (last and ts_ns <= last.ts_ns) or ts_ns < self.last_quote_ns.get(sym, 0):
+            return {"symbol": sym, "snapshot": last, "decision": decision, "ignored": True}
+
         snap = self.get_engine(sym).update_ohlcv(open_, high, low, close, volume, ts_ns)
         self.last_snapshots[sym] = snap
+        self.last_prices[sym] = close
+        self.last_quote_ns[sym] = ts_ns
+        if history_only:
+            return {"symbol": sym, "snapshot": snap, "decision": decision,
+                    "equity": self.total_equity(), "status": "history"}
 
-        # 1. Mark & manage existing position
-        self._manage_open_position(sym, snap)
+        pos = self.positions.get(sym)
+        if pos:
+            # The first partial candle of a manual entry can include prices
+            # from before the fill. Do not apply those extremes retroactively.
+            partial = ts_ns <= pos.entry_bar_ns
+            self._manage_open_position(
+                sym, close, close if partial else high, close if partial else low,
+                snap.atr_14, completed=not partial,
+            )
         self._check_risk_guardrails()
 
-        # 2. Evaluate signal if flat and allowed
-        decision = SignalDecision(direction=0, confidence=0.0, stop_atr_mult=2.0, tp_atr_mult=3.0)
-        if snap.initialized and self.auto_trade_enabled and not self.kill_switch_active:
-            cd = self.cooldown_bars.get(sym, 0)
-            if cd > 0:
-                self.cooldown_bars[sym] = cd - 1
-            elif sym not in self.positions and evaluate_fn is not None:
-                decision = evaluate_fn(snap)
-                if decision.direction != 0:
-                    self.open_position(sym, decision, snap)
+        # A loss starts a full cooldown *after* the exit candle. Keep ticking
+        # on distinct native closes even when entries are paused.
+        exited = self.last_exit_ns.get(sym) == ts_ns
+        cd = self.cooldown_bars.get(sym, 0)
+        if cd and not exited:
+            self.cooldown_bars[sym] = cd - 1
+        candidate = signal_snapshot or snap
+        if self.kill_switch_active:
+            status, reason = "halted", self.kill_switch_reason
+        elif exited:
+            status, reason = "closed", "Position closed on this candle"
+        elif sym in self.positions:
+            status, reason = "holding", "Managing open position"
+        elif not self.auto_trade_enabled:
+            status, reason = "paused", "Automatic entries paused"
+        elif cd:
+            status, reason = "cooldown", f"Post-loss cooldown · {cd - 1} bars left"
+        elif evaluate_fn is None:
+            status, reason = "waiting", "Waiting for a completed signal candle"
+        elif not candidate.initialized:
+            status, reason = "warming", "Warming up indicators"
+        else:
+            decision = evaluate_fn(candidate)
+            if not decision.direction:
+                status, reason = "waiting", decision.reason or "No setup"
+            elif self.open_position(sym, decision, candidate, source="auto") is None:
+                status, reason = "blocked", self.last_block[sym]
+            else:
+                status, reason = "entered", decision.reason
 
-        # Record equity curve sample
         eq = round(self.total_equity(), 2)
         ts_sec = int(ts_ns // 1_000_000_000) if ts_ns > 0 else int(datetime.now(timezone.utc).timestamp())
         self.equity_curve.append({"time": ts_sec, "equity": eq, "drawdown_pct": round(self.drawdown_pct() * 100.0, 3)})
@@ -337,10 +410,8 @@ class PaperExecutionLedger:
             self.equity_curve = self.equity_curve[-500:]
 
         return {
-            "symbol": sym,
-            "snapshot": snap,
-            "decision": decision,
-            "equity": eq,
+            "symbol": sym, "snapshot": snap, "decision": decision, "equity": eq,
+            "status": status, "reason": reason,
         }
 
     def open_position(
@@ -348,19 +419,26 @@ class PaperExecutionLedger:
         symbol: str,
         decision: SignalDecision,
         snap: FeatureSnapshot,
+        *,
+        source: str = "manual",
     ) -> Optional[PaperPosition]:
         sym = symbol.upper()
+        self.last_block.pop(sym, None)
         if sym in self.positions or self.kill_switch_active:
+            self.last_block[sym] = "Kill switch active" if self.kill_switch_active else "Position already open"
             return None
         if decision.direction == -1 and not self.allow_shorting:
+            self.last_block[sym] = "Short entries disabled"
             return None
 
         eq = self.total_equity()
         if eq <= 0:
+            self.last_block[sym] = "No available equity"
             return None
 
         # Gross exposure cap
         if self.gross_exposure() >= eq * self.risk.max_total_exposure_pct:
+            self.last_block[sym] = "Gross exposure limit reached"
             return None
 
         atr = max(snap.atr_14, snap.close * 0.001)
@@ -371,9 +449,14 @@ class PaperExecutionLedger:
         rt_cost_bps = (self.costs.taker_fee * 2.0) * 10_000.0 + (self.costs.half_spread_bps * 2.0)
         expected_tp_bps = (tp_dist / max(snap.close, 1e-9)) * 10_000.0
         if expected_tp_bps < rt_cost_bps * self.risk.min_reward_to_cost_ratio:
+            self.last_block[sym] = (
+                f"Target {expected_tp_bps:.1f} bps below cost threshold "
+                f"{rt_cost_bps * self.risk.min_reward_to_cost_ratio:.1f} bps"
+            )
             return None
 
-        risk_dollars = eq * self.risk.risk_per_trade_pct * max(0.1, min(1.0, decision.size_scale))
+        risk_pct = self.auto_risk_per_trade_pct if source == "auto" else self.risk.risk_per_trade_pct
+        risk_dollars = eq * risk_pct * max(0.1, min(1.0, decision.size_scale))
         qty_risk = risk_dollars / max(stop_dist, 1e-9)
         avail_notional = max(0.0, eq * self.risk.max_total_exposure_pct - self.gross_exposure())
         max_notional = min(eq * self.risk.max_position_notional_pct, avail_notional)
@@ -382,6 +465,7 @@ class PaperExecutionLedger:
         if self.asset_class == AssetClassType.EQUITIES:
             qty = float(int(qty))
         if qty <= 0:
+            self.last_block[sym] = "Size below one tradable unit"
             return None
 
         side = "LONG" if decision.direction == 1 else "SHORT"
@@ -390,9 +474,8 @@ class PaperExecutionLedger:
         self.cash -= entry_fee
         self.total_fees += entry_fee
 
-        self._pos_seq += 1
         pos = PaperPosition(
-            id=f"{sym}-{self._pos_seq:04d}",
+            id=f"{sym}-{uuid4().hex}",
             symbol=sym,
             side=side,
             entry_price=fill_px,
@@ -400,57 +483,62 @@ class PaperExecutionLedger:
             stop_loss=fill_px - stop_dist if side == "LONG" else fill_px + stop_dist,
             take_profit=fill_px + tp_dist if side == "LONG" else fill_px - tp_dist,
             initial_risk=stop_dist,
-            entry_time=datetime.now(timezone.utc).strftime("%H:%M:%S"),
+            entry_time=datetime.now(timezone.utc).isoformat(),
             entry_fee=entry_fee,
             peak_price=fill_px,
             trough_price=fill_px,
             reason=decision.reason,
+            source=source,
+            entry_bar_ns=self.last_quote_ns.get(sym, snap.ts_ns),
         )
         self.positions[sym] = pos
         return pos
 
-    def _manage_open_position(self, sym: str, snap: FeatureSnapshot) -> None:
+    def _manage_open_position(
+        self, sym: str, close: float, high: float, low: float, atr: float, *, completed: bool,
+    ) -> None:
         pos = self.positions.get(sym)
         if pos is None:
             return
 
-        pos.bars_held += 1
-        atr = max(snap.atr_14, snap.close * 0.001)
+        if completed:
+            pos.bars_held += 1
+        atr = max(atr, close * 0.001)
         rt_mult = (self.costs.taker_fee * 2.0) + (self.costs.half_spread_bps * 2.0 / 10_000.0)
 
         if pos.side == "LONG":
-            pos.unrealized_pnl = (snap.close - pos.entry_price) * pos.qty
-            pos.peak_price = max(pos.peak_price, snap.high)
+            pos.unrealized_pnl = (close - pos.entry_price) * pos.qty
+            pos.peak_price = max(pos.peak_price, high)
 
-            if snap.low <= pos.stop_loss or snap.close <= pos.stop_loss:
-                self.close_position(sym, min(snap.close, pos.stop_loss), reason="STOP_LOSS")
+            if low <= pos.stop_loss:
+                self.close_position(sym, min(close, pos.stop_loss), reason="STOP_LOSS")
                 return
-            if snap.high >= pos.take_profit or snap.close >= pos.take_profit:
-                self.close_position(sym, max(snap.close, pos.take_profit), reason="TAKE_PROFIT")
+            if high >= pos.take_profit:
+                self.close_position(sym, max(close, pos.take_profit), reason="TAKE_PROFIT")
                 return
-            if pos.initial_risk > 0 and (pos.peak_price - pos.entry_price) >= pos.initial_risk:
+            if completed and pos.initial_risk > 0 and (pos.peak_price - pos.entry_price) >= pos.initial_risk:
                 pos.trailing_active = True
                 be = pos.entry_price * (1.0 + rt_mult)
                 trail = pos.peak_price - atr * 1.8
                 pos.stop_loss = max(pos.stop_loss, be, trail)
         else:
-            pos.unrealized_pnl = (pos.entry_price - snap.close) * pos.qty
-            pos.trough_price = min(pos.trough_price, snap.low)
+            pos.unrealized_pnl = (pos.entry_price - close) * pos.qty
+            pos.trough_price = min(pos.trough_price, low)
 
-            if snap.high >= pos.stop_loss or snap.close >= pos.stop_loss:
-                self.close_position(sym, max(snap.close, pos.stop_loss), reason="STOP_LOSS")
+            if high >= pos.stop_loss:
+                self.close_position(sym, max(close, pos.stop_loss), reason="STOP_LOSS")
                 return
-            if snap.low <= pos.take_profit or snap.close <= pos.take_profit:
-                self.close_position(sym, min(snap.close, pos.take_profit), reason="TAKE_PROFIT")
+            if low <= pos.take_profit:
+                self.close_position(sym, min(close, pos.take_profit), reason="TAKE_PROFIT")
                 return
-            if pos.initial_risk > 0 and (pos.entry_price - pos.trough_price) >= pos.initial_risk:
+            if completed and pos.initial_risk > 0 and (pos.entry_price - pos.trough_price) >= pos.initial_risk:
                 pos.trailing_active = True
                 be = pos.entry_price * (1.0 - rt_mult)
                 trail = pos.trough_price + atr * 1.8
                 pos.stop_loss = min(pos.stop_loss, be, trail)
 
-        if pos.bars_held >= 96:
-            self.close_position(sym, snap.close, reason="TIME_STOP")
+        if completed and pos.bars_held >= 96:
+            self.close_position(sym, close, reason="TIME_STOP")
 
     def close_position(self, symbol: str, market_price: float, reason: str = "MANUAL") -> Optional[PaperTrade]:
         sym = symbol.upper()
@@ -467,6 +555,7 @@ class PaperExecutionLedger:
         total_trade_fees = pos.entry_fee + exit_fee
         net = gross - total_trade_fees
         self.realized_pnl += net
+        self.last_exit_ns[sym] = self.last_quote_ns.get(sym, 0)
 
         if net < 0:
             self.consecutive_losses += 1
@@ -485,7 +574,11 @@ class PaperExecutionLedger:
             fees=total_trade_fees,
             net_pnl=net,
             reason=reason,
-            timestamp=datetime.now(timezone.utc).strftime("%H:%M:%S"),
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            entry_time=pos.entry_time,
+            source=pos.source,
+            entry_reason=pos.reason,
+            bars_held=pos.bars_held,
         )
         self.trades.append(tr)
         return tr

@@ -46,6 +46,9 @@ class TradeRecord:
     reason: str
     strategy: str = "MicroEnsemble"
     created_at: str = ""
+    source: str = "unknown"
+    entry_reason: str = ""
+    bars_held: int = 0
     
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -67,6 +70,11 @@ class PositionRecord:
     initial_stop_loss: float = 0.0
     trailing_active: bool = False
     created_at: str = ""
+    source: str = "unknown"
+    entry_reason: str = ""
+    entry_fee: float = 0.0
+    bars_held: int = 0
+    entry_bar_ns: int = 0
     
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -106,7 +114,7 @@ class Database:
         
         # For in-memory database, we need a persistent connection
         if self._is_memory:
-            self._persistent_conn = sqlite3.connect(':memory:')
+            self._persistent_conn = sqlite3.connect(':memory:', check_same_thread=False)
             self._persistent_conn.row_factory = sqlite3.Row
         
         self._init_database()
@@ -116,8 +124,8 @@ class Database:
         """Get database connection with context manager."""
         if self._is_memory:
             # Reuse persistent connection for in-memory DB
-            yield self._persistent_conn
-            self._persistent_conn.commit()
+            with self._persistent_conn:
+                yield self._persistent_conn
         else:
             # Create new connection for file-based DB
             conn = sqlite3.connect(self.db_path)
@@ -196,6 +204,22 @@ class Database:
                 )
             """)
             
+            # Additive migration. Legacy fills have no reliable entry provenance.
+            common = {
+                "source": "TEXT NOT NULL DEFAULT 'unknown'",
+                "entry_reason": "TEXT NOT NULL DEFAULT ''",
+                "bars_held": "INTEGER NOT NULL DEFAULT 0",
+            }
+            for table, columns in (
+                ("trades", common),
+                ("positions", {**common, "entry_fee": "REAL NOT NULL DEFAULT 0",
+                               "entry_bar_ns": "INTEGER NOT NULL DEFAULT 0"}),
+            ):
+                existing = {row["name"] for row in cursor.execute(f"PRAGMA table_info({table})")}
+                for name, definition in columns.items():
+                    if name not in existing:
+                        cursor.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+
             # Create indexes for faster queries
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_trades_symbol ON trades(symbol)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_trades_date ON trades(created_at)")
@@ -207,22 +231,26 @@ class Database:
     # TRADES
     # =========================================================================
     
-    def save_trade(self, trade: TradeRecord) -> bool:
-        """Save a completed trade to database."""
+    def save_trade(self, trade: TradeRecord, market: Optional[str] = None) -> bool:
+        """Record a close and remove its open record in the same transaction."""
         try:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute("""
                     INSERT OR REPLACE INTO trades 
                     (id, symbol, side, entry_price, exit_price, size, 
-                     gross_pnl, fee, net_pnl, entry_time, exit_time, reason, strategy)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     gross_pnl, fee, net_pnl, entry_time, exit_time, reason, strategy,
+                     source, entry_reason, bars_held)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     trade.id, trade.symbol, trade.side, trade.entry_price,
                     trade.exit_price, trade.size, trade.gross_pnl, trade.fee,
                     trade.net_pnl, trade.entry_time, trade.exit_time,
-                    trade.reason, trade.strategy
+                    trade.reason, trade.strategy, trade.source, trade.entry_reason, trade.bars_held
                 ))
+                if market:
+                    cursor.execute("DELETE FROM positions WHERE id IN (?, ?)",
+                                   (f"{market}:{trade.id}", trade.id))
             logger.debug(f"Saved trade {trade.id} to database")
             return True
         except Exception as e:
@@ -237,7 +265,7 @@ class Database:
                 cursor = conn.cursor()
                 cursor.execute("""
                     SELECT * FROM trades 
-                    ORDER BY created_at DESC 
+                    ORDER BY created_at DESC, rowid DESC
                     LIMIT ?
                 """, (limit,))
                 
@@ -256,6 +284,9 @@ class Database:
                         exit_time=row['exit_time'],
                         reason=row['reason'],
                         strategy=row['strategy'] or 'MicroEnsemble',
+                        source=row['source'],
+                        entry_reason=row['entry_reason'],
+                        bars_held=row['bars_held'],
                         created_at=row['created_at'],
                     ))
         except Exception as e:
@@ -290,6 +321,9 @@ class Database:
                         exit_time=row['exit_time'],
                         reason=row['reason'],
                         strategy=row['strategy'] or 'MicroEnsemble',
+                        source=row['source'],
+                        entry_reason=row['entry_reason'],
+                        bars_held=row['bars_held'],
                         created_at=row['created_at'],
                     ))
         except Exception as e:
@@ -350,17 +384,24 @@ class Database:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute("""
-                    INSERT OR REPLACE INTO positions 
+                    INSERT INTO positions
                     (id, symbol, side, entry_price, size, entry_time, 
                      stop_loss, take_profit, highest_price, lowest_price,
-                     initial_stop_loss, trailing_active)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     initial_stop_loss, trailing_active, source, entry_reason, entry_fee,
+                     bars_held, entry_bar_ns)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        stop_loss = excluded.stop_loss, take_profit = excluded.take_profit,
+                        highest_price = excluded.highest_price, lowest_price = excluded.lowest_price,
+                        trailing_active = excluded.trailing_active, bars_held = excluded.bars_held
                 """, (
                     position.id, position.symbol, position.side,
                     position.entry_price, position.size, position.entry_time,
                     position.stop_loss, position.take_profit,
                     position.highest_price, position.lowest_price,
-                    position.initial_stop_loss, 1 if position.trailing_active else 0
+                    position.initial_stop_loss, 1 if position.trailing_active else 0,
+                    position.source, position.entry_reason, position.entry_fee,
+                    position.bars_held, position.entry_bar_ns
                 ))
             logger.debug(f"Saved position {position.id} to database")
             return True
@@ -402,6 +443,11 @@ class Database:
                         lowest_price=row['lowest_price'],
                         initial_stop_loss=row['initial_stop_loss'],
                         trailing_active=bool(row['trailing_active']),
+                        source=row['source'],
+                        entry_reason=row['entry_reason'],
+                        entry_fee=row['entry_fee'],
+                        bars_held=row['bars_held'],
+                        entry_bar_ns=row['entry_bar_ns'],
                         created_at=row['created_at'],
                     ))
         except Exception as e:

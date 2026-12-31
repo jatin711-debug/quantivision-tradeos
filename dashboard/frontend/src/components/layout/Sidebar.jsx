@@ -10,17 +10,19 @@ import {
     Layers,
     History,
     BarChart3,
+    Bot,
     Settings,
     Zap,
     ZapOff,
 } from 'lucide-react';
-import { selectAllPositions, selectGlobalStats } from '../../store/tradingSlice';
+import { selectAllPositions, selectGlobalStats, selectMarketType, selectMarketOpen } from '../../store/tradingSlice';
 
 const NAV_ITEMS = [
     { id: 'dashboard', icon: LayoutDashboard, label: 'Trading Terminal' },
     { id: 'backtest', icon: FlaskConical, label: 'Backtest & ML Lab' },
     { id: 'watchlist', icon: Compass, label: 'Markets & Screener' },
     { id: 'positions', icon: Layers, label: 'Positions & Risk' },
+    { id: 'automation', icon: Bot, label: 'Paper Automation' },
     { id: 'history', icon: History, label: 'Execution Blotter' },
     { id: 'analytics', icon: BarChart3, label: 'Analytics & Telemetry' },
 ];
@@ -28,14 +30,23 @@ const NAV_ITEMS = [
 export const Sidebar = ({ activeView, onViewChange, sendMessage }) => {
     const positions = useSelector(selectAllPositions);
     const stats = useSelector(selectGlobalStats);
-    const autoEnabled = stats.autoTradeEnabled && !stats.killSwitchActive;
+    const market = useSelector(selectMarketType);
+    const fresh = useSelector(selectMarketOpen);
+    const confirmed = stats.autoTradeEnabled !== null && Boolean(stats.automation);
+    const autoEnabled = confirmed && stats.autoTradeEnabled && !stats.killSwitchActive;
+    const scope = market === 'crypto' ? 'Crypto' : 'Stocks';
+    const label = !confirmed ? 'Paper automation · awaiting server'
+        : stats.killSwitchActive ? 'Paper trading halted · manage risk'
+        : autoEnabled ? `${scope} · Local sim · ${fresh ? 'Auto on' : 'Waiting for data'} · Click to pause`
+        : `${scope} · Local sim · Paused · Open automation`;
 
     const handleToggleAutoTrade = () => {
         if (stats.killSwitchActive) {
             onViewChange?.('positions');
             return;
         }
-        sendMessage?.({ action: 'toggle_auto_trade' });
+        if (autoEnabled) sendMessage?.({ action: 'set_auto_trade', enabled: false });
+        else onViewChange?.('automation');
     };
 
     return (
@@ -70,28 +81,23 @@ export const Sidebar = ({ activeView, onViewChange, sendMessage }) => {
             <div className="w-6 h-px my-2" style={{ background: 'var(--border-default)' }} />
 
             <div className="flex flex-col gap-1.5">
-                {/* Master Auto-Trade Toggle */}
+                {/* Local paper entries only. Enabling goes through the monitor. */}
                 <button
                     onClick={handleToggleAutoTrade}
                     className="sidebar-btn"
                     style={{
-                        color: autoEnabled ? 'var(--accent-success)' : 'var(--text-muted)',
-                        background: autoEnabled ? 'var(--accent-success-soft)' : 'transparent',
+                        color: autoEnabled ? (fresh ? 'var(--accent-success)' : 'var(--accent-warning)') : 'var(--text-muted)',
+                        background: autoEnabled ? (fresh ? 'var(--accent-success-soft)' : 'var(--accent-warning-soft)') : 'transparent',
                     }}
-                    aria-label="Toggle Auto-Trade"
+                    aria-label={label}
+                    disabled={!confirmed}
                 >
                     {autoEnabled ? (
                         <Zap className="w-[17px] h-[17px]" strokeWidth={2} />
                     ) : (
                         <ZapOff className="w-[17px] h-[17px]" strokeWidth={1.8} />
                     )}
-                    <span className="sidebar-tooltip">
-                        {stats.killSwitchActive
-                            ? 'Kill Switch Active — Click to Manage'
-                            : autoEnabled
-                                ? 'Auto-Trade: ON (Click to Pause)'
-                                : 'Auto-Trade: PAUSED (Click to Enable)'}
-                    </span>
+                    <span className="sidebar-tooltip">{label}</span>
                 </button>
 
                 {/* Settings & Brokers */}

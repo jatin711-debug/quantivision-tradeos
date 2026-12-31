@@ -4,7 +4,7 @@
 
 import { useEffect, useState, useMemo } from 'react';
 import { useSelector, useDispatch } from 'react-redux';
-import { Search, Plus, ArrowRight, X, LayoutDashboard, FlaskConical, Compass, Layers, History, BarChart3, Settings } from 'lucide-react';
+import { Search, Plus, ArrowRight, X, LayoutDashboard, FlaskConical, Compass, Layers, History, BarChart3, Settings, Bot } from 'lucide-react';
 import {
     selectCommandPaletteOpen,
     setCommandPaletteOpen,
@@ -21,6 +21,7 @@ const QUICK_VIEWS = [
     { id: 'backtest', label: 'Backtest & ML Lab', icon: FlaskConical },
     { id: 'watchlist', label: 'Markets & Screener', icon: Compass },
     { id: 'positions', label: 'Positions & Risk', icon: Layers },
+    { id: 'automation', label: 'Paper Automation', icon: Bot },
     { id: 'history', label: 'Execution Blotter', icon: History },
     { id: 'analytics', label: 'Analytics & Telemetry', icon: BarChart3 },
     { id: 'settings', label: 'Brokers & Settings', icon: Settings },
