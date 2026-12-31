@@ -4,7 +4,7 @@
 
 import { createSlice } from '@reduxjs/toolkit';
 
-const TIMEFRAMES = ['1m', '5m', '15m', '1h'];
+const TIMEFRAMES = ['1m', '5m', '15m', '1h', '4h', '1d'];
 
 const getInitialDrawerState = () => {
     if (typeof window !== 'undefined') {
@@ -14,11 +14,13 @@ const getInitialDrawerState = () => {
 };
 
 const initialState = {
-    viewTimeframe: '1m',
+    viewTimeframe: '15m',
+    lookbackDays: 7, // Configurable 1..365 days historical window
     chartType: 'candlestick', // 'candlestick' | 'line' | 'area'
-    selectedIndicator: 'none', // 'none' | 'rsi' | 'macd'
+    selectedIndicator: 'none', // 'none' | 'rsi' | 'macd' | 'squeeze'
     timeframes: TIMEFRAMES,
     chartVisibleRange: null,
+    executionMode: 'local', // 'local' | 'alpaca_paper'
 
     // Flexible workspace controls
     rightDrawerOpen: getInitialDrawerState(),
@@ -34,6 +36,17 @@ const uiSlice = createSlice({
         setViewTimeframe: (state, action) => {
             if (TIMEFRAMES.includes(action.payload)) {
                 state.viewTimeframe = action.payload;
+            }
+        },
+        setLookbackDays: (state, action) => {
+            const val = Number(action.payload);
+            if (Number.isFinite(val)) {
+                state.lookbackDays = Math.max(1, Math.min(365, Math.round(val)));
+            }
+        },
+        setExecutionMode: (state, action) => {
+            if (['local', 'alpaca_paper'].includes(action.payload)) {
+                state.executionMode = action.payload;
             }
         },
         setChartType: (state, action) => {
@@ -70,6 +83,8 @@ const uiSlice = createSlice({
 
 export const {
     setViewTimeframe,
+    setLookbackDays,
+    setExecutionMode,
     setChartType,
     setSelectedIndicator,
     setChartVisibleRange,
@@ -81,6 +96,8 @@ export const {
 } = uiSlice.actions;
 
 export const selectViewTimeframe = (state) => state.ui.viewTimeframe;
+export const selectLookbackDays = (state) => state.ui.lookbackDays;
+export const selectExecutionMode = (state) => state.ui.executionMode;
 export const selectChartType = (state) => state.ui.chartType;
 export const selectSelectedIndicator = (state) => state.ui.selectedIndicator;
 export const selectTimeframes = (state) => state.ui.timeframes;

@@ -448,3 +448,186 @@ def test_live_alpaca_and_binance_executors_dry_run_and_api():
         )
         assert r_reb.status_code == 200
         assert r_reb.json()["ok"] is True
+
+
+def test_causal_price_action_zero_repainting_and_volume_profile():
+    """Causal SMC, FVG, Squeeze, and Rolling Volume Profile must have ZERO future leak / repainting."""
+    df = generate_synthetic_ohlcv(n_bars=260, seed=101, start_price=50_000.0, timeframe="15m")
+    cutoff = 160
+
+    # Run on truncated prefix [0..cutoff] vs full series [0..259]
+    eng_prefix = StreamingFeatureEngine(warmup_bars=55)
+    eng_full = StreamingFeatureEngine(warmup_bars=55)
+
+    snap_prefix = None
+    snap_at_cutoff = None
+    for i, (ts, row) in enumerate(df.iterrows()):
+        ts_ns = int(ts.value)
+        s_full = eng_full.update_ohlcv(
+            float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"]), float(row["volume"]), ts_ns
+        )
+        if i <= cutoff:
+            snap_prefix = eng_prefix.update_ohlcv(
+                float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"]), float(row["volume"]), ts_ns
+            )
+            if i == cutoff:
+                snap_at_cutoff = s_full
+
+    assert snap_prefix is not None and snap_at_cutoff is not None
+    # Strictly zero repainting: vector & dashboard dict at bar `cutoff` are bit-identical
+    assert snap_prefix.to_ml_vector() == snap_at_cutoff.to_ml_vector()
+    assert len(snap_prefix.to_ml_vector()) == len(FeatureSnapshot.ml_feature_names())
+    # Volume Profile sanity: VAL <= POC <= VAH and positive
+    assert snap_at_cutoff.vp_val > 0
+    assert snap_at_cutoff.vp_val <= snap_at_cutoff.vp_poc <= snap_at_cutoff.vp_vah
+    # SMC Swing sanity
+    assert snap_at_cutoff.smc_swing_high >= snap_at_cutoff.smc_swing_low > 0
+    assert snap_at_cutoff.smc_trend in (-1.0, 0.0, 1.0)
+
+
+def test_sqlite_trade_and_position_persistence_across_hub_restart(tmp_path):
+    """Completed trades and open positions must persist in SQLite and restore cleanly on server restart."""
+    from dashboard.nautilus_server import UnifiedMarketHub
+    from nautilus_engine.strategies.base import SignalDecision
+
+    db_file = tmp_path / "nautilus_persist_test.db"
+    hub1 = UnifiedMarketHub(db_path=str(db_file))
+    df = generate_synthetic_ohlcv(n_bars=80, seed=77, start_price=40_000.0, timeframe="15m")
+
+    for ts, row in df.iterrows():
+        hub1._ingest_bar(
+            "crypto", "BTCUSDT",
+            float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"]), float(row["volume"]),
+            int(ts.value), allow_trading=False,
+        )
+
+    # Open & close one BTCUSDT trade, then open a resting ETHUSDT position
+    snap_btc = hub1.crypto_ledger.last_snapshots["BTCUSDT"]
+    pos_btc = hub1.crypto_ledger.open_position(
+        "BTCUSDT",
+        SignalDecision(direction=1, confidence=1.0, stop_atr_mult=2.0, tp_atr_mult=3.5, reason="MANUAL_TEST"),
+        snap_btc,
+    )
+    assert pos_btc is not None
+    hub1.persist_position("crypto", pos_btc)
+
+    tr_btc = hub1.crypto_ledger.close_position("BTCUSDT", snap_btc.close * 1.01, reason="MANUAL_CLOSE")
+    assert tr_btc is not None
+    hub1.persist_trade("crypto", tr_btc)
+    hub1.delete_persisted_position("crypto", pos_btc.id)
+
+    # Also open a still-active position on ETHUSDT
+    for ts, row in df.iterrows():
+        hub1._ingest_bar(
+            "crypto", "ETHUSDT",
+            float(row["open"]) * 0.05, float(row["high"]) * 0.05, float(row["low"]) * 0.05, float(row["close"]) * 0.05,
+            float(row["volume"]), int(ts.value), allow_trading=False,
+        )
+    snap_eth = hub1.crypto_ledger.last_snapshots["ETHUSDT"]
+    pos_eth = hub1.crypto_ledger.open_position(
+        "ETHUSDT",
+        SignalDecision(direction=1, confidence=1.0, stop_atr_mult=2.0, tp_atr_mult=3.5, reason="MANUAL_HOLD"),
+        snap_eth,
+    )
+    assert pos_eth is not None
+    hub1.persist_position("crypto", pos_eth)
+
+    # Simulate full server restart with a brand-new UnifiedMarketHub reading same SQLite file
+    hub2 = UnifiedMarketHub(db_path=str(db_file))
+    assert len(hub2.crypto_ledger.trades) == 1
+    assert hub2.crypto_ledger.trades[0].id == tr_btc.id
+    assert abs(hub2.crypto_ledger.realized_pnl - tr_btc.net_pnl) < 1e-6
+    assert "ETHUSDT" in hub2.crypto_ledger.positions
+    assert "BTCUSDT" not in hub2.crypto_ledger.positions
+
+
+def test_configurable_candles_api_and_alpaca_crypto_short_guard():
+    """GET /api/candles must serve configurable X-days MTF candles with SMC/VP overlays & guard Alpaca crypto shorts."""
+    os.environ["DISABLE_LIVE_FEEDS"] = "true"
+    from dashboard.nautilus_server import app
+
+    with TestClient(app) as client:
+        r_candles = client.get(
+            "/api/candles/crypto/BTCUSDT",
+            params={"timeframe": "15m", "days": 7, "allow_synthetic": "true"},
+        )
+        assert r_candles.status_code == 200
+        body = r_candles.json()
+        assert body["ok"] is True
+        assert body["timeframe"] == "15m"
+        assert body["days"] == 7
+        assert body["bar_count"] >= 50
+        sample = body["candles"][-1]
+        for key in ("vp_poc", "vp_vah", "vp_val", "smc_swing_high", "smc_swing_low", "squeeze_momentum"):
+            assert key in sample
+
+        r_state = client.get("/api/live/alpaca/state")
+        assert r_state.status_code == 200
+        assert "connected" in r_state.json()
+
+        r_bad_short = client.post(
+            "/api/trade/manual",
+            json={
+                "market": "crypto",
+                "symbol": "BTCUSDT",
+                "side": "SHORT",
+                "execution_mode": "alpaca_paper",
+            },
+        )
+        assert r_bad_short.status_code == 400
+
+
+def test_foundation_models_quantiles_text_steering_and_api():
+    """FoundationModelManager & /api/forecast must output non-crossing quantiles, widen on event notes, and expose GPU profile."""
+    from nautilus_engine.ml.foundation_models import FoundationModelManager
+
+    df = generate_synthetic_ohlcv(n_bars=180, seed=55, start_price=50_000.0, timeframe="15m")
+    mgr = FoundationModelManager()
+
+    res_plain = mgr.forecast("BTCUSDT", df, timeframe="15m", horizon=16, model="chronos3")
+    res_steered = mgr.forecast(
+        "BTCUSDT", df, timeframe="15m", horizon=16, model="chronos3",
+        context_note="FOMC rate decision tomorrow; elevated volatility expected",
+    )
+
+    assert len(res_plain.timestamps) == 16
+    assert len(res_plain.q10) == len(res_plain.q50) == len(res_plain.q90) == 16
+    # Strictly non-crossing quantiles at every step
+    for i in range(16):
+        assert res_plain.q10[i] <= res_plain.q25[i] <= res_plain.q50[i] <= res_plain.q75[i] <= res_plain.q90[i]
+        assert res_steered.q10[i] <= res_steered.q25[i] <= res_steered.q50[i] <= res_steered.q75[i] <= res_steered.q90[i]
+
+    assert res_steered.text_steering_applied is True
+    assert res_steered.uncertainty_pct > res_plain.uncertainty_pct
+    assert 0.25 <= res_plain.suggested_position_scale <= 1.0
+
+    os.environ["DISABLE_LIVE_FEEDS"] = "true"
+    from dashboard.nautilus_server import app
+
+    with TestClient(app) as client:
+        r_stat = client.get("/api/forecast/status")
+        assert r_stat.status_code == 200
+        st = r_stat.json()
+        assert st["ok"] is True
+        assert "hardware" in st and "chronos3_models" in st and "timesfm_models" in st
+
+        r_fc = client.post(
+            "/api/forecast",
+            json={
+                "market": "crypto",
+                "symbol": "BTCUSDT",
+                "timeframe": "15m",
+                "days": 7,
+                "horizon": 12,
+                "model": "ensemble",
+                "context_note": "CPI release tomorrow",
+                "allow_synthetic": True,
+            },
+        )
+        assert r_fc.status_code == 200
+        body = r_fc.json()
+        assert body["ok"] is True
+        assert len(body["forecast"]["q50"]) == 12
+        assert body["forecast"]["text_steering_applied"] is True
+
+

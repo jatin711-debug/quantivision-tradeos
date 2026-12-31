@@ -36,7 +36,7 @@ from pydantic import BaseModel, Field
 import uvicorn
 import websockets
 
-from dashboard.database import Database, TradeRecord as DBTradeRecord
+from dashboard.database import Database, PositionRecord as DBPositionRecord, TradeRecord as DBTradeRecord
 from nautilus_engine.backtest.portfolio_runner import NautilusPortfolioRunner
 from nautilus_engine.backtest.runner import NautilusBacktestRunner
 from nautilus_engine.config import (
@@ -48,10 +48,10 @@ from nautilus_engine.config import (
 )
 from nautilus_engine.data.catalog import MarketDataCatalog, fetch_binance_klines, fetch_equity_bars
 from nautilus_engine.data.crypto_derivatives import align_derivatives_to_ohlcv, fetch_funding_history
-from nautilus_engine.features.streaming import FeatureSnapshot
+from nautilus_engine.features.streaming import FeatureSnapshot, StreamingFeatureEngine
 from nautilus_engine.live.alpaca_executor import AlpacaBrokerClient, AlpacaLiveExecutor
 from nautilus_engine.live.binance_executor import BinanceLiveExecutor, BinanceTestnetClient
-from nautilus_engine.live.node import PaperExecutionLedger
+from nautilus_engine.live.node import PaperExecutionLedger, PaperPosition, PaperTrade
 from nautilus_engine.strategies.adaptive_regime_strategy import AdaptiveRegimeConfig, AdaptiveRegimeStrategy
 from nautilus_engine.strategies.base import SignalDecision
 
@@ -121,6 +121,21 @@ class ManualTradeRequest(BaseModel):
     market: str = Field(default="crypto", pattern="^(crypto|stocks)$")
     symbol: str
     side: str = Field(pattern="^(LONG|SHORT)$")
+    execution_mode: str = Field(default="local", pattern="^(local|alpaca_paper)$")
+    notional_usd: Optional[float] = Field(default=None, gt=1.0, le=50_000.0)
+
+
+class ForecastRequest(BaseModel):
+    market: str = Field(default="crypto", pattern="^(crypto|stocks)$")
+    symbol: str = Field(default="BTCUSDT")
+    timeframe: str = Field(default="15m")
+    days: int = Field(default=14, ge=1, le=365)
+    horizon: int = Field(default=24, ge=4, le=64)
+    model: str = Field(default="chronos3", pattern="^(chronos3|timesfm|ensemble)$")
+    chronos_size: Optional[str] = Field(default=None, pattern="^(tiny|mini|small|base|large)$")
+    timesfm_version: str = Field(default="2.5", pattern="^(2\\.5|3\\.0)$")
+    context_note: str = Field(default="", max_length=400)
+    allow_synthetic: bool = True
 
 
 # =============================================================================
@@ -130,7 +145,7 @@ class ManualTradeRequest(BaseModel):
 @dataclass
 class SymbolFeedState:
     symbol: str
-    candles: Deque[Dict[str, Any]] = field(default_factory=lambda: deque(maxlen=300))
+    candles: Deque[Dict[str, Any]] = field(default_factory=lambda: deque(maxlen=1500))
     current_price: float = 0.0
     price_change_pct: float = 0.0
     open_price_ref: float = 0.0
@@ -148,16 +163,84 @@ def _evaluate_adaptive_snapshot(snap: FeatureSnapshot, cfg: AdaptiveRegimeConfig
     return AdaptiveRegimeStrategy.evaluate_signal(strat, snap)
 
 
+def _build_candle_payload(
+    o: float,
+    h: float,
+    l: float,
+    c: float,
+    v: float,
+    ts_ns: int,
+    ind: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Build unified OHLCV + Nautilus compiled indicator + causal price-action candle payload."""
+    ts_sec = int(ts_ns // 1_000_000_000) if ts_ns > 0 else int(datetime.now(timezone.utc).timestamp())
+    dt_str = datetime.fromtimestamp(ts_sec, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+    return {
+        "time": dt_str,
+        "timestamp": ts_sec,
+        "open": round(o, 6),
+        "high": round(h, 6),
+        "low": round(l, 6),
+        "close": round(c, 6),
+        "volume": round(v, 4),
+        # Unlimited compiled Nautilus indicators attached to every bar
+        "ema_fast": ind["ema_9"],
+        "ema_slow": ind["ema_21"],
+        "ema_50": ind["ema_50"],
+        "ema_200": ind["ema_200"],
+        "hma_20": ind["hma_20"],
+        "vwap": ind["vwap"],
+        "rsi": ind["rsi_14"],
+        "macd": ind["macd"],
+        "macd_signal": ind["macd_signal"],
+        "bb_upper": ind["bb_upper"],
+        "bb_middle": ind["bb_middle"],
+        "bb_lower": ind["bb_lower"],
+        "kc_upper": ind["kc_upper"],
+        "kc_lower": ind["kc_lower"],
+        "dc_upper": ind["dc_upper"],
+        "dc_lower": ind["dc_lower"],
+        "atr": ind["atr_14"],
+        # Causal Institutional Price Action (SMC / FVG / Squeeze / Volume Profile)
+        "vp_poc": ind.get("vp_poc", 0.0),
+        "vp_vah": ind.get("vp_vah", 0.0),
+        "vp_val": ind.get("vp_val", 0.0),
+        "smc_swing_high": ind.get("smc_swing_high", 0.0),
+        "smc_swing_low": ind.get("smc_swing_low", 0.0),
+        "smc_trend": ind.get("smc_trend", 0),
+        "smc_event": ind.get("smc_event", 0),
+        "liquidity_sweep": ind.get("liquidity_sweep", 0),
+        "fvg_bull_level": ind.get("fvg_bull_level", 0.0),
+        "fvg_bear_level": ind.get("fvg_bear_level", 0.0),
+        "squeeze_on": ind.get("squeeze_on", False),
+        "squeeze_momentum": ind.get("squeeze_momentum", 0.0),
+        "squeeze_release": ind.get("squeeze_release", 0),
+    }
+
+
+def _to_alpaca_symbol(market: str, symbol: str) -> str:
+    sym = symbol.strip().upper()
+    if market == "crypto":
+        if "/" in sym:
+            return sym
+        if sym.endswith("USDT"):
+            return f"{sym[:-4]}/USD"
+        if sym.endswith("USD") and len(sym) > 3:
+            return f"{sym[:-3]}/USD"
+        return f"{sym}/USD"
+    return sym
+
+
 class UnifiedMarketHub:
     """
     Manages both Crypto (Binance live WS) and US Equities (Alpaca/Finnhub/Yahoo)
-    simultaneously inside one process with unified risk guardrails & persistence.
+    simultaneously inside one process with unified risk guardrails & SQLite persistence.
     """
 
-    def __init__(self):
+    def __init__(self, db_path: Optional[str] = None):
         self.settings = get_settings()
         self.catalog = MarketDataCatalog()
-        self.db = Database(db_path=str(self.settings.database_path))
+        self.db = Database(db_path=str(db_path or self.settings.database_path))
 
         # Two isolated institutional ledgers sharing exact same risk & matching rules
         self.crypto_ledger = PaperExecutionLedger(
@@ -196,12 +279,135 @@ class UnifiedMarketHub:
         self._crypto_ws: Optional[Any] = None
         self._running = False
         self._started_at = datetime.now(timezone.utc)
+        self._restore_from_db()
 
     def get_ledger(self, market: str) -> PaperExecutionLedger:
         return self.stocks_ledger if market == "stocks" else self.crypto_ledger
 
     def get_symbols_map(self, market: str) -> Dict[str, SymbolFeedState]:
         return self.stock_symbols if market == "stocks" else self.crypto_symbols
+
+    def persist_trade(self, market: str, tr: PaperTrade) -> None:
+        """Persist a completed paper trade cleanly to SQLite."""
+        try:
+            self.db.save_trade(
+                DBTradeRecord(
+                    id=tr.id,
+                    symbol=tr.symbol,
+                    side=tr.side,
+                    entry_price=tr.entry_price,
+                    exit_price=tr.exit_price,
+                    size=tr.qty,
+                    gross_pnl=tr.gross_pnl,
+                    fee=tr.fees,
+                    net_pnl=tr.net_pnl,
+                    entry_time=tr.timestamp,
+                    exit_time=tr.timestamp,
+                    reason=tr.reason,
+                    strategy=f"Nautilus-{market}",
+                )
+            )
+        except Exception as exc:
+            logger.warning("SQLite save_trade failed for %s: %s", tr.id, exc)
+
+    def persist_position(self, market: str, pos: PaperPosition) -> None:
+        """Persist an open paper position to SQLite so restarts preserve active positions."""
+        try:
+            self.db.save_position(
+                DBPositionRecord(
+                    id=f"{market}:{pos.id}",
+                    symbol=pos.symbol,
+                    side=pos.side,
+                    entry_price=pos.entry_price,
+                    size=pos.qty,
+                    entry_time=pos.entry_time,
+                    stop_loss=pos.stop_loss,
+                    take_profit=pos.take_profit,
+                    highest_price=pos.peak_price,
+                    lowest_price=pos.trough_price,
+                    initial_stop_loss=pos.stop_loss,
+                    trailing_active=pos.trailing_active,
+                )
+            )
+        except Exception as exc:
+            logger.warning("SQLite save_position failed for %s: %s", pos.id, exc)
+
+    def delete_persisted_position(self, market: str, pos_id: str) -> None:
+        try:
+            self.db.delete_position(f"{market}:{pos_id}")
+            self.db.delete_position(pos_id)
+        except Exception as exc:
+            logger.debug("SQLite delete_position skipped: %s", exc)
+
+    def _restore_from_db(self) -> None:
+        """Restore persisted trades & open positions from SQLite on server startup."""
+        try:
+            saved_trades = list(reversed(self.db.load_all_trades(limit=500)))
+            for rec in saved_trades:
+                is_stock = (
+                    str(rec.strategy).endswith("-stocks")
+                    or (not str(rec.strategy).endswith("-crypto") and not str(rec.symbol).upper().endswith("USDT"))
+                )
+                ledger = self.stocks_ledger if is_stock else self.crypto_ledger
+                tr = PaperTrade(
+                    id=rec.id,
+                    symbol=rec.symbol,
+                    side=rec.side,
+                    entry_price=float(rec.entry_price),
+                    exit_price=float(rec.exit_price),
+                    qty=float(rec.size),
+                    gross_pnl=float(rec.gross_pnl),
+                    fees=float(rec.fee),
+                    net_pnl=float(rec.net_pnl),
+                    reason=rec.reason or "",
+                    timestamp=rec.exit_time or rec.entry_time or "",
+                )
+                ledger.trades.append(tr)
+                ledger.realized_pnl += tr.net_pnl
+                ledger.total_fees += tr.fees
+                ledger.cash += tr.net_pnl
+                ledger.peak_equity = max(ledger.peak_equity, ledger.cash)
+                ledger.day_start_equity = ledger.cash
+
+            saved_positions = self.db.load_all_positions()
+            for prec in saved_positions:
+                raw_id = str(prec.id)
+                if raw_id.startswith("stocks:"):
+                    market = "stocks"
+                    pos_id = raw_id.split(":", 1)[1]
+                elif raw_id.startswith("crypto:"):
+                    market = "crypto"
+                    pos_id = raw_id.split(":", 1)[1]
+                else:
+                    market = "crypto" if str(prec.symbol).upper().endswith("USDT") else "stocks"
+                    pos_id = raw_id
+                ledger = self.get_ledger(market)
+                sym = str(prec.symbol).upper()
+                ledger.positions[sym] = PaperPosition(
+                    id=pos_id,
+                    symbol=sym,
+                    side=str(prec.side).upper(),
+                    entry_price=float(prec.entry_price),
+                    qty=float(prec.size),
+                    stop_loss=float(prec.stop_loss),
+                    take_profit=float(prec.take_profit),
+                    initial_risk=max(abs(float(prec.entry_price) - float(prec.stop_loss)), 1e-6),
+                    entry_time=str(prec.entry_time),
+                    entry_fee=0.0,
+                    peak_price=float(prec.highest_price or prec.entry_price),
+                    trough_price=float(prec.lowest_price or prec.entry_price),
+                    trailing_active=bool(prec.trailing_active),
+                    reason="RESTORED_FROM_DB",
+                )
+            if saved_trades or saved_positions:
+                logger.info(
+                    "Restored %d trades and %d open positions from SQLite (%s)",
+                    len(saved_trades),
+                    len(saved_positions),
+                    self.db.db_path,
+                )
+        except Exception as exc:
+            logger.warning("SQLite startup restore skipped: %s", exc)
 
     async def start(self) -> None:
         self._running = True
@@ -238,31 +444,21 @@ class UnifiedMarketHub:
 
         eval_fn = (lambda s: _evaluate_adaptive_snapshot(s, self._strategy_cfg)) if allow_trading else None
         prev_trade_count = len(ledger.trades)
+        prev_pos = ledger.positions.get(sym)
         res = ledger.on_bar(sym, o, h, l, c, v, ts_ns, evaluate_fn=eval_fn)
         snap: FeatureSnapshot = res["snapshot"]
         decision: SignalDecision = res["decision"]
 
-        # Persist any newly completed trade to SQLite
+        # Persist any newly completed trade or position change to SQLite
         if len(ledger.trades) > prev_trade_count:
             for tr in ledger.trades[prev_trade_count:]:
-                try:
-                    self.db.insert_trade(
-                        DBTradeRecord(
-                            trade_id=tr.id,
-                            symbol=tr.symbol,
-                            side=tr.side,
-                            entry_price=tr.entry_price,
-                            exit_price=tr.exit_price,
-                            size=tr.qty,
-                            pnl=tr.net_pnl,
-                            fees=tr.fees,
-                            reason=tr.reason,
-                            entry_time=tr.timestamp,
-                            exit_time=tr.timestamp,
-                        )
-                    )
-                except Exception as exc:
-                    logger.debug("SQLite trade persist skipped: %s", exc)
+                self.persist_trade(market, tr)
+            if prev_pos is not None and sym not in ledger.positions:
+                self.delete_persisted_position(market, prev_pos.id)
+
+        cur_pos = ledger.positions.get(sym)
+        if cur_pos is not None and (prev_pos is None or cur_pos.id != prev_pos.id):
+            self.persist_position(market, cur_pos)
 
         if state.open_price_ref <= 0:
             state.open_price_ref = o
@@ -277,35 +473,8 @@ class UnifiedMarketHub:
             "regime": snap.regime.value,
         }
 
-        ts_sec = int(ts_ns // 1_000_000_000) if ts_ns > 0 else int(datetime.now(timezone.utc).timestamp())
-        dt_str = datetime.fromtimestamp(ts_sec, tz=timezone.utc).strftime("%H:%M:%S")
-        candle_payload = {
-            "time": dt_str,
-            "timestamp": ts_sec,
-            "open": round(o, 6),
-            "high": round(h, 6),
-            "low": round(l, 6),
-            "close": round(c, 6),
-            "volume": round(v, 4),
-            # Unlimited compiled Nautilus indicators attached to every bar
-            "ema_fast": ind["ema_9"],
-            "ema_slow": ind["ema_21"],
-            "ema_50": ind["ema_50"],
-            "ema_200": ind["ema_200"],
-            "hma_20": ind["hma_20"],
-            "vwap": ind["vwap"],
-            "rsi": ind["rsi_14"],
-            "macd": ind["macd"],
-            "macd_signal": ind["macd_signal"],
-            "bb_upper": ind["bb_upper"],
-            "bb_middle": ind["bb_middle"],
-            "bb_lower": ind["bb_lower"],
-            "kc_upper": ind["kc_upper"],
-            "kc_lower": ind["kc_lower"],
-            "dc_upper": ind["dc_upper"],
-            "dc_lower": ind["dc_lower"],
-            "atr": ind["atr_14"],
-        }
+        candle_payload = _build_candle_payload(o, h, l, c, v, ts_ns, ind)
+        ts_sec = candle_payload["timestamp"]
         if state.candles and state.candles[-1].get("timestamp") == ts_sec:
             state.candles[-1] = candle_payload
         else:
@@ -591,15 +760,16 @@ async def get_status():
         "uptime_seconds": int((datetime.now(timezone.utc) - hub._started_at).total_seconds()),
         "crypto": hub.crypto_ledger.stats_dict(),
         "stocks": hub.stocks_ledger.stats_dict(),
-        "indicators_count": 32,
+        "indicators_count": 50,
+        "db_path": str(hub.db.db_path),
     }
 
 
 @app.get("/api/indicators")
 async def list_indicators():
-    """Return all unlimited free O(1) NautilusTrader indicators available to strategies & UI."""
+    """Return all unlimited free O(1) NautilusTrader + causal price-action indicators."""
     return {
-        "provider": "NautilusTrader Compiled O(1) Indicators (Unlimited & Free)",
+        "provider": "NautilusTrader Compiled O(1) + Causal SMC/FVG/Volume-Profile (Unlimited & Free)",
         "overlays": [
             {"key": "ema_fast", "label": "EMA 9", "color": "#22d3ee"},
             {"key": "ema_slow", "label": "EMA 21", "color": "#f59e0b"},
@@ -610,9 +780,250 @@ async def list_indicators():
             {"key": "bb", "label": "Bollinger Bands (20,2)", "color": "#60a5fa"},
             {"key": "kc", "label": "Keltner Channel (20,1.5)", "color": "#fbbf24"},
             {"key": "dc", "label": "Donchian Channel (20)", "color": "#34d399"},
+            {"key": "vp", "label": "Volume Profile (POC/VAH/VAL)", "color": "#f97316"},
+            {"key": "smc", "label": "Causal SMC Swing Structure", "color": "#06b6d4"},
+            {"key": "fvg", "label": "Unmitigated Fair Value Gaps", "color": "#8b5cf6"},
         ],
-        "oscillators": ["rsi_14", "macd", "macd_signal", "macd_hist", "stoch_k", "stoch_d", "cci_20", "roc_10", "atr_14", "efficiency_ratio", "vol_ratio", "return_zscore_20", "volume_zscore_20", "bar_imbalance"],
+        "oscillators": [
+            "rsi_14", "macd", "macd_signal", "macd_hist", "stoch_k", "stoch_d",
+            "cci_20", "roc_10", "atr_14", "efficiency_ratio", "vol_ratio",
+            "return_zscore_20", "volume_zscore_20", "bar_imbalance",
+            "squeeze_momentum", "smc_trend", "fvg_imbalance_score", "price_vs_poc_atr",
+        ],
     }
+
+
+@app.get("/api/candles/{market}/{symbol}")
+async def get_historical_candles(
+    market: str,
+    symbol: str,
+    timeframe: str = "15m",
+    days: int = 7,
+    max_bars: int = 1500,
+    refresh: bool = False,
+    allow_synthetic: bool = True,
+):
+    """
+    Fetch configurable X-days multi-timeframe OHLCV + all 50 compiled Nautilus &
+    causal SMC/FVG/Squeeze/Volume-Profile indicators for any crypto or equity symbol.
+    """
+    if market not in ("crypto", "stocks"):
+        raise HTTPException(status_code=400, detail="market must be 'crypto' or 'stocks'")
+    tf = timeframe.lower()
+    valid_tfs = {"1m", "5m", "15m", "1h", "4h", "1d"}
+    if tf not in valid_tfs:
+        raise HTTPException(status_code=400, detail=f"Unsupported timeframe '{timeframe}'. Use one of {sorted(valid_tfs)}")
+
+    clamped_days = max(1, min(365, int(days)))
+    clamped_max_bars = max(100, min(3000, int(max_bars)))
+    sym = symbol.strip().upper()
+    if market == "crypto" and not sym.endswith("USDT") and "/" not in sym:
+        sym = f"{sym}USDT"
+
+    loop = asyncio.get_running_loop()
+
+    def _load_and_compute():
+        asset = AssetClassType.EQUITIES if market == "stocks" else AssetClassType.CRYPTO
+        bars_per_day = {"1m": 1440, "5m": 288, "15m": 96, "1h": 24, "4h": 6, "1d": 1}[tf]
+        warmup_pad = 65
+        if asset == AssetClassType.CRYPTO:
+            req_limit = min(clamped_max_bars + warmup_pad, max(160, clamped_days * bars_per_day + warmup_pad))
+            fetch_days = clamped_days
+        else:
+            req_limit = clamped_max_bars + warmup_pad
+            fetch_days = max(clamped_days + 12, 15) if tf != "1d" else max(clamped_days + 90, 120)
+
+        df = hub.catalog.load_ohlcv(
+            asset_class=asset,
+            symbol=sym,
+            timeframe=tf,
+            limit=req_limit,
+            days=fetch_days,
+            refresh=refresh,
+            allow_synthetic_fallback=allow_synthetic,
+        )
+        if df is None or df.empty:
+            raise ValueError(f"No historical OHLCV bars available for {sym} ({tf}, {clamped_days}d)")
+
+        engine = StreamingFeatureEngine(warmup_bars=55)
+        all_candles: List[Dict[str, Any]] = []
+        last_ind: Dict[str, Any] = {}
+        for ts, row in df.iterrows():
+            ts_ns = int(ts.value) if hasattr(ts, "value") else 0
+            snap = engine.update_ohlcv(
+                float(row["open"]),
+                float(row["high"]),
+                float(row["low"]),
+                float(row["close"]),
+                float(row["volume"]),
+                ts_ns=ts_ns,
+            )
+            last_ind = snap.to_dashboard_dict()
+            all_candles.append(
+                _build_candle_payload(
+                    float(row["open"]),
+                    float(row["high"]),
+                    float(row["low"]),
+                    float(row["close"]),
+                    float(row["volume"]),
+                    ts_ns,
+                    last_ind,
+                )
+            )
+
+        if all_candles:
+            latest_ts = all_candles[-1]["timestamp"]
+            cutoff_ts = latest_ts - (clamped_days * 86400)
+            sliced = [c for c in all_candles if c["timestamp"] >= cutoff_ts]
+            if len(sliced) < 20:
+                sliced = all_candles[-min(len(all_candles), clamped_max_bars):]
+            elif len(sliced) > clamped_max_bars:
+                sliced = sliced[-clamped_max_bars:]
+        else:
+            sliced = []
+
+        return {
+            "ok": True,
+            "market": market,
+            "symbol": sym,
+            "timeframe": tf,
+            "days": clamped_days,
+            "bar_count": len(sliced),
+            "candles": sliced,
+            "latest_indicators": last_ind,
+        }
+
+    try:
+        return await loop.run_in_executor(None, _load_and_compute)
+    except Exception as exc:
+        logger.warning("Historical candles fetch failed for %s (%s %dd): %s", sym, tf, clamped_days, exc)
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/forecast/status")
+async def get_forecast_status():
+    """Return local GPU/VRAM hardware profile and Chronos-3 / TimesFM model availability."""
+    from nautilus_engine.ml.foundation_models import (
+        CHRONOS3_MODELS,
+        TIMESFM_MODELS,
+        get_foundation_manager,
+    )
+
+    mgr = get_foundation_manager()
+    return {
+        "ok": True,
+        "hardware": mgr.hw.to_dict(),
+        "chronos3_models": CHRONOS3_MODELS,
+        "timesfm_models": TIMESFM_MODELS,
+    }
+
+
+@app.post("/api/forecast")
+async def run_foundation_forecast(req: ForecastRequest):
+    """
+    Generate probabilistic q10/q25/q50/q75/q90 forecast cone + institutional risk/sizing
+    metrics using Amazon Chronos-3 (Apache-2.0), Google TimesFM 2.5 (Apache-2.0), or Ensemble.
+    """
+    tf = req.timeframe.lower()
+    valid_tfs = {"1m", "5m", "15m", "1h", "4h", "1d"}
+    if tf not in valid_tfs:
+        raise HTTPException(status_code=400, detail=f"Unsupported timeframe '{req.timeframe}'")
+
+    sym = req.symbol.strip().upper()
+    if req.market == "crypto" and not sym.endswith("USDT") and "/" not in sym:
+        sym = f"{sym}USDT"
+
+    loop = asyncio.get_running_loop()
+
+    def _predict():
+        from nautilus_engine.ml.foundation_models import get_foundation_manager
+
+        asset = AssetClassType.EQUITIES if req.market == "stocks" else AssetClassType.CRYPTO
+        bars_per_day = {"1m": 1440, "5m": 288, "15m": 96, "1h": 24, "4h": 6, "1d": 1}[tf]
+        req_limit = min(1500, max(200, req.days * bars_per_day))
+        fetch_days = max(req.days + 10, 15) if asset == AssetClassType.EQUITIES else req.days
+
+        df = hub.catalog.load_ohlcv(
+            asset_class=asset,
+            symbol=sym,
+            timeframe=tf,
+            limit=req_limit,
+            days=fetch_days,
+            refresh=False,
+            allow_synthetic_fallback=req.allow_synthetic,
+        )
+        if df is None or len(df) < 20:
+            raise ValueError(f"Insufficient historical bars for {sym} ({tf}) forecast")
+
+        mgr = get_foundation_manager()
+        res = mgr.forecast(
+            symbol=sym,
+            df=df,
+            timeframe=tf,
+            horizon=req.horizon,
+            model=req.model,
+            chronos_size=req.chronos_size,
+            timesfm_version=req.timesfm_version,
+            context_note=req.context_note,
+        )
+        return {
+            "ok": True,
+            "forecast": res.to_dict(),
+            "hardware": mgr.hw.to_dict(),
+        }
+
+    try:
+        return await loop.run_in_executor(None, _predict)
+    except Exception as exc:
+        logger.warning("Forecast failed for %s (%s): %s", sym, req.model, exc)
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/live/alpaca/state")
+async def get_live_alpaca_state():
+    """Return live Alpaca Paper/Live account summary, open positions, and open orders."""
+    loop = asyncio.get_running_loop()
+
+    def _fetch():
+        client = AlpacaBrokerClient()
+        if not client.is_configured:
+            return {
+                "connected": False,
+                "mode": "paper" if client.paper else "live",
+                "account": None,
+                "positions": [],
+                "open_orders": [],
+                "reason": "Alpaca credentials not configured",
+            }
+        account = client.get_account()
+        positions = list(client.list_positions().values())
+        raw_orders = client.list_orders(status="open")
+        open_orders = [
+            {
+                "id": o.get("id", ""),
+                "symbol": o.get("symbol", ""),
+                "side": str(o.get("side", "")).upper(),
+                "qty": float(o.get("qty") or 0.0),
+                "order_type": o.get("type", ""),
+                "limit_price": float(o["limit_price"]) if o.get("limit_price") else None,
+                "status": o.get("status", ""),
+                "created_at": o.get("created_at", ""),
+            }
+            for o in raw_orders
+        ]
+        return {
+            "connected": True,
+            "mode": account.get("mode", "paper"),
+            "account": account,
+            "positions": positions,
+            "open_orders": open_orders,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+
+    try:
+        return await loop.run_in_executor(None, _fetch)
+    except Exception as exc:
+        return {"connected": False, "error": str(exc), "positions": [], "open_orders": []}
 
 
 @app.post("/api/kill-switch")
@@ -622,7 +1033,12 @@ async def kill_switch(req: KillSwitchRequest):
     for m in targets:
         ledger = hub.get_ledger(m)
         if req.action == "trigger":
+            open_ids = [p.id for p in ledger.positions.values()]
             closed = ledger.trigger_kill_switch(req.reason)
+            for tr in closed:
+                hub.persist_trade(m, tr)
+            for pid in open_ids:
+                hub.delete_persisted_position(m, pid)
             closed_count += len(closed)
         else:
             ledger.reset_kill_switch()
@@ -641,6 +1057,63 @@ async def kill_switch(req: KillSwitchRequest):
 async def manual_trade(req: ManualTradeRequest):
     ledger = hub.get_ledger(req.market)
     sym = req.symbol.upper()
+
+    # Optional live routing directly to Alpaca Paper / Live broker
+    if req.execution_mode == "alpaca_paper":
+        loop = asyncio.get_running_loop()
+
+        def _submit_alpaca():
+            client = AlpacaBrokerClient(paper=True)
+            if not client.is_configured:
+                raise ValueError("Alpaca API credentials are not configured in environment/.env")
+            if req.market == "crypto" and req.side == "SHORT":
+                raise ValueError("Alpaca Crypto is spot-only (LONG only). Use US Equities for SHORT or switch to Local Sim.")
+
+            alpaca_sym = _to_alpaca_symbol(req.market, sym)
+            notional = float(req.notional_usd or 2000.0)
+            if req.market == "crypto":
+                q = client.get_latest_crypto_quotes([alpaca_sym]).get(alpaca_sym)
+                px = (q["mid"] if q else 0.0) or ledger.last_prices.get(sym, 0.0)
+                if px <= 0:
+                    raise ValueError(f"Unable to fetch live price for {alpaca_sym}")
+                qty = round(notional / px, 4)
+                tif = "gtc"
+            else:
+                q = client.get_latest_quotes([alpaca_sym]).get(alpaca_sym)
+                px = (q["mid"] if q else 0.0) or ledger.last_prices.get(sym, 0.0)
+                if px <= 0:
+                    raise ValueError(f"Unable to fetch live price for {alpaca_sym}")
+                qty = max(1, int(notional / px))
+                tif = "day"
+
+            order = client.submit_order(
+                symbol=alpaca_sym,
+                side="buy" if req.side == "LONG" else "sell",
+                qty=qty,
+                order_type="market",
+                time_in_force=tif,
+            )
+            return {
+                "ok": True,
+                "execution_mode": "alpaca_paper",
+                "broker": "alpaca",
+                "alpaca_order": {
+                    "id": order.get("id", ""),
+                    "symbol": order.get("symbol", alpaca_sym),
+                    "side": str(order.get("side", "")).upper(),
+                    "qty": order.get("qty", str(qty)),
+                    "status": order.get("status", ""),
+                    "filled_avg_price": order.get("filled_avg_price"),
+                    "est_price": round(px, 4),
+                },
+            }
+
+        try:
+            return await loop.run_in_executor(None, _submit_alpaca)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    # Default: Local simulated PaperExecutionLedger (persisted to SQLite)
     snap = ledger.last_snapshots.get(sym)
     if snap is None:
         raise HTTPException(status_code=400, detail=f"No market data loaded yet for {sym}")
@@ -654,20 +1127,41 @@ async def manual_trade(req: ManualTradeRequest):
     pos = ledger.open_position(sym, decision, snap)
     if pos is None:
         raise HTTPException(status_code=400, detail="Order blocked by risk guardrails or open position already exists")
-    return {"ok": True, "position": pos.to_dict()}
+    hub.persist_position(req.market, pos)
+    return {"ok": True, "execution_mode": "local", "position": pos.to_dict()}
 
 
 @app.post("/api/positions/{market}/{symbol}/close")
-async def close_position(market: str, symbol: str):
-    ledger = hub.get_ledger(market)
+async def close_position(market: str, symbol: str, execution_mode: str = "local"):
     sym = symbol.upper()
+    if execution_mode == "alpaca_paper":
+        loop = asyncio.get_running_loop()
+
+        def _close_alpaca():
+            client = AlpacaBrokerClient(paper=True)
+            if not client.is_configured:
+                raise ValueError("Alpaca API credentials not configured")
+            alpaca_sym = _to_alpaca_symbol(market, sym)
+            res = client.close_position(alpaca_sym)
+            return {"ok": True, "execution_mode": "alpaca_paper", "alpaca_close": res}
+
+        try:
+            return await loop.run_in_executor(None, _close_alpaca)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    ledger = hub.get_ledger(market)
     px = ledger.last_prices.get(sym)
     if px is None:
         raise HTTPException(status_code=404, detail=f"No price found for {sym}")
+    prev_pos = ledger.positions.get(sym)
     tr = ledger.close_position(sym, px, reason="MANUAL_CLOSE")
     if tr is None:
         raise HTTPException(status_code=404, detail=f"No open position for {sym}")
-    return {"ok": True, "trade": tr.to_dict()}
+    hub.persist_trade(market, tr)
+    if prev_pos is not None:
+        hub.delete_persisted_position(market, prev_pos.id)
+    return {"ok": True, "execution_mode": "local", "trade": tr.to_dict()}
 
 
 @app.post("/api/backtest")
@@ -899,7 +1393,13 @@ async def _handle_ws(websocket: WebSocket, market: str):
                 if not ledger.kill_switch_active:
                     ledger.auto_trade_enabled = not ledger.auto_trade_enabled
             elif action == "kill_switch":
-                hub.get_ledger(market).trigger_kill_switch(msg.get("reason", "Dashboard WS Kill Switch"))
+                ledger = hub.get_ledger(market)
+                open_ids = [p.id for p in ledger.positions.values()]
+                closed = ledger.trigger_kill_switch(msg.get("reason", "Dashboard WS Kill Switch"))
+                for tr in closed:
+                    hub.persist_trade(market, tr)
+                for pid in open_ids:
+                    hub.delete_persisted_position(market, pid)
             elif action == "reset_kill_switch":
                 ledger = hub.get_ledger(market)
                 ledger.reset_kill_switch()
@@ -908,8 +1408,13 @@ async def _handle_ws(websocket: WebSocket, market: str):
                 sym = str(msg["symbol"]).upper()
                 ledger = hub.get_ledger(market)
                 px = ledger.last_prices.get(sym, 0.0)
+                prev_pos = ledger.positions.get(sym)
                 if px > 0:
-                    ledger.close_position(sym, px, reason="MANUAL_CLOSE")
+                    tr = ledger.close_position(sym, px, reason="MANUAL_CLOSE")
+                    if tr is not None:
+                        hub.persist_trade(market, tr)
+                        if prev_pos is not None:
+                            hub.delete_persisted_position(market, prev_pos.id)
             await websocket.send_text(json.dumps(hub.build_payload(market)))
     except WebSocketDisconnect:
         pass

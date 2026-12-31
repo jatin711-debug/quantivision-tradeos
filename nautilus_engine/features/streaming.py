@@ -41,6 +41,8 @@ from nautilus_trader.indicators import (
 )
 from nautilus_trader.model.data import Bar
 
+from nautilus_engine.features.price_action import CausalPriceActionTracker, PriceActionSnapshot
+
 
 class MarketRegime(str, Enum):
     WARMUP = "warmup"
@@ -164,6 +166,26 @@ class FeatureSnapshot:
     price_vs_vwap: float
     obv_slope: float
 
+    # Causal Institutional Price Action (SMC / FVG / Squeeze / Volume Profile)
+    smc_trend: float = 0.0
+    smc_event: float = 0.0
+    smc_swing_high: float = 0.0
+    smc_swing_low: float = 0.0
+    smc_premium_discount: float = 0.5
+    liquidity_sweep: float = 0.0
+    fvg_bull_level: float = 0.0
+    fvg_bear_level: float = 0.0
+    fvg_imbalance_score: float = 0.0
+    dist_to_fvg_atr: float = 0.0
+    squeeze_duration: float = 0.0
+    squeeze_release: float = 0.0
+    squeeze_momentum: float = 0.0
+    vp_poc: float = 0.0
+    vp_vah: float = 0.0
+    vp_val: float = 0.0
+    price_vs_poc_atr: float = 0.0
+    vp_value_area_pos: float = 0.5
+
     def to_ml_vector(self) -> List[float]:
         """Stationary, scale-invariant feature vector for ML alpha models."""
         return [
@@ -196,6 +218,12 @@ class FeatureSnapshot:
             self.price_vs_ema50,
             self.price_vs_vwap,
             self.obv_slope,
+            # Pruned OOS-validated continuous causal price-action features
+            # (discrete SMC/FVG/sweep flags remain available on FeatureSnapshot & UI overlays)
+            self.smc_premium_discount,
+            self.squeeze_momentum,
+            self.price_vs_poc_atr,
+            self.vp_value_area_pos,
         ]
 
     @staticmethod
@@ -230,6 +258,10 @@ class FeatureSnapshot:
             "price_vs_ema50",
             "price_vs_vwap",
             "obv_slope",
+            "smc_premium_discount",
+            "squeeze_momentum",
+            "price_vs_poc_atr",
+            "vp_value_area_pos",
         ]
 
     def to_dashboard_dict(self) -> Dict[str, float | str | bool]:
@@ -270,6 +302,25 @@ class FeatureSnapshot:
             "volume_zscore_20": round(self.volume_zscore_20, 3),
             "realized_vol_20": round(self.realized_vol_20, 5),
             "bar_imbalance": round(self.bar_imbalance, 4),
+            # Causal SMC / FVG / Squeeze / Volume Profile
+            "smc_trend": int(self.smc_trend),
+            "smc_event": int(self.smc_event),
+            "smc_swing_high": round(self.smc_swing_high, 6),
+            "smc_swing_low": round(self.smc_swing_low, 6),
+            "smc_premium_discount": round(self.smc_premium_discount, 4),
+            "liquidity_sweep": int(self.liquidity_sweep),
+            "fvg_bull_level": round(self.fvg_bull_level, 6),
+            "fvg_bear_level": round(self.fvg_bear_level, 6),
+            "fvg_imbalance_score": round(self.fvg_imbalance_score, 4),
+            "dist_to_fvg_atr": round(self.dist_to_fvg_atr, 4),
+            "squeeze_duration": round(self.squeeze_duration, 4),
+            "squeeze_release": int(self.squeeze_release),
+            "squeeze_momentum": round(self.squeeze_momentum, 4),
+            "vp_poc": round(self.vp_poc, 6),
+            "vp_vah": round(self.vp_vah, 6),
+            "vp_val": round(self.vp_val, 6),
+            "price_vs_poc_atr": round(self.price_vs_poc_atr, 4),
+            "vp_value_area_pos": round(self.vp_value_area_pos, 4),
         }
 
 
@@ -317,6 +368,7 @@ class StreamingFeatureEngine:
         self._vol_stats = _RollingStats(20)
         self._obv_stats = _RollingStats(10)
         self._prev_obv = 0.0
+        self._price_action = CausalPriceActionTracker()
         self.last_snapshot: Optional[FeatureSnapshot] = None
 
     @property
@@ -460,6 +512,20 @@ class StreamingFeatureEngine:
         price_vs_vwap = (close - vwap_val) / max(vwap_val, 1e-9)
         obv_slope = self._obv_stats.zscore(obv_delta) if self._obv_stats.initialized else 0.0
 
+        # Strictly causal Institutional Price Action (SMC / FVG / Squeeze / Volume Profile)
+        pa: PriceActionSnapshot = self._price_action.update(
+            open_=open_,
+            high=high,
+            low=low,
+            close=close,
+            volume=volume,
+            atr=atr_val,
+            squeeze_on=bool(squeeze_on > 0.5),
+            bb_middle=bb_m,
+            dc_upper=dc_u,
+            dc_lower=dc_l,
+        )
+
         # Market Regime classification (strictly causal, no look-ahead)
         regime = self._classify_regime(
             initialized=self.initialized,
@@ -526,6 +592,24 @@ class StreamingFeatureEngine:
             price_vs_ema50=price_vs_ema50,
             price_vs_vwap=price_vs_vwap,
             obv_slope=obv_slope,
+            smc_trend=pa.smc_trend,
+            smc_event=pa.smc_event,
+            smc_swing_high=pa.smc_swing_high,
+            smc_swing_low=pa.smc_swing_low,
+            smc_premium_discount=pa.smc_premium_discount,
+            liquidity_sweep=pa.liquidity_sweep,
+            fvg_bull_level=pa.fvg_bull_level,
+            fvg_bear_level=pa.fvg_bear_level,
+            fvg_imbalance_score=pa.fvg_imbalance_score,
+            dist_to_fvg_atr=pa.dist_to_fvg_atr,
+            squeeze_duration=pa.squeeze_duration,
+            squeeze_release=pa.squeeze_release,
+            squeeze_momentum=pa.squeeze_momentum,
+            vp_poc=pa.vp_poc,
+            vp_vah=pa.vp_vah,
+            vp_val=pa.vp_val,
+            price_vs_poc_atr=pa.price_vs_poc_atr,
+            vp_value_area_pos=pa.vp_value_area_pos,
         )
         self.last_snapshot = snap
         return snap

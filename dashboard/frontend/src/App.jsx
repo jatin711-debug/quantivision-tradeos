@@ -61,7 +61,9 @@ const InlineIndicatorStrip = ({ coinData }) => {
         ['EMA 9', ind.ema_9], ['EMA 21', ind.ema_21], ['EMA 50', ind.ema_50],
         ['VWAP', ind.vwap], ['RSI 14', ind.rsi_14], ['MACD', ind.macd],
         ['ATR 14', ind.atr_14], ['BB Upper', ind.bb_upper], ['BB Lower', ind.bb_lower],
-        ['Stoch %K', ind.stoch_k], ['CCI 20', ind.cci_20], ['Vol Ratio', ind.vol_ratio],
+        ['VP POC', ind.vp_poc], ['VP VAH', ind.vp_vah], ['VP VAL', ind.vp_val],
+        ['SMC Trend', ind.smc_trend], ['Squeeze Mom', ind.squeeze_momentum], ['FVG Score', ind.fvg_imbalance_score],
+        ['Swing High', ind.smc_swing_high], ['Swing Low', ind.smc_swing_low], ['Vol Ratio', ind.vol_ratio],
     ];
     return (
         <div className="surface-panel h-full overflow-auto p-2.5">

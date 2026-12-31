@@ -45,6 +45,9 @@ CROSS_SECTIONAL_RANK_COLS = [
     "rsi_14_norm",
     "volume_zscore_20",
     "atr_pct",
+    "squeeze_momentum",
+    "price_vs_poc_atr",
+    "smc_premium_discount",
 ]
 
 

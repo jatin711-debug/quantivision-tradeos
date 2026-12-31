@@ -45,11 +45,15 @@ def compute_live_target_weights(
     refresh_data: bool = True,
     allow_synthetic_fallback: bool = False,
     catalog: Optional[MarketDataCatalog] = None,
+    use_foundation_models: bool = False,
+    foundation_model: str = "chronos3",
+    foundation_blend_weight: float = 0.20,
+    context_note: str = "",
 ) -> Tuple[Dict[str, float], Dict[str, Any]]:
     """
-    Download latest bars, run compiled O(1) indicators + optional Purged ML Ranker,
-    and return exact target weights (symbol -> signed weight in [-1, 1]) plus
-    full institutional diagnostics.
+    Download latest bars, run compiled O(1) indicators + optional Purged ML Ranker
+    + optional Chronos-3 / TimesFM foundation-model risk-sizing & alpha blend,
+    and return exact target weights plus full institutional diagnostics.
     """
     cat = catalog or MarketDataCatalog()
     data_by_sym: Dict[str, pd.DataFrame] = {}
@@ -121,6 +125,24 @@ def compute_live_target_weights(
         except Exception as exc:
             ml_diagnostics = {"error": str(exc)}
 
+    # Optional GPU Time-Series Foundation Model (Chronos-3 / TimesFM) risk & alpha layer
+    fm_scores: Dict[str, Dict[str, float]] = {}
+    if use_foundation_models:
+        try:
+            from nautilus_engine.ml.foundation_models import get_foundation_manager
+
+            fm_scores = get_foundation_manager().score_basket_alpha(
+                data_by_symbol=data_by_sym,
+                timeframe=timeframe,
+                horizon=10,
+                model=foundation_model,
+                context_note=context_note,
+            )
+        except Exception as exc:
+            fm_scores = {}
+            if ml_diagnostics is not None:
+                ml_diagnostics["foundation_error"] = str(exc)
+
     # Institutional Factor Score per symbol (exact parity with CrossSectionalAlphaStrategy)
     raw_ready: List[Tuple[str, FeatureSnapshot, float, float]] = []
     for sym, snap in snaps.items():
@@ -166,6 +188,28 @@ def compute_live_target_weights(
     else:
         ready = raw_ready
 
+    # Optional blend with cross-sectionally z-scored Foundation Model risk-adjusted score
+    if fm_scores and foundation_blend_weight > 0:
+        fm_vals = [fm_scores[x[0]]["risk_adjusted_score"] for x in ready if x[0] in fm_scores]
+        if len(fm_vals) >= 2:
+            fm_mean = sum(fm_vals) / len(fm_vals)
+            fm_std = math.sqrt(sum((v - fm_mean) ** 2 for v in fm_vals) / len(fm_vals))
+            w_fm = max(0.0, min(0.5, foundation_blend_weight))
+            ready = [
+                (
+                    sym,
+                    snap,
+                    (1.0 - w_fm) * score
+                    + w_fm * (
+                        (fm_scores[sym]["risk_adjusted_score"] - fm_mean) / fm_std
+                        if (sym in fm_scores and fm_std > 1e-9)
+                        else 0.0
+                    ),
+                    vol,
+                )
+                for sym, snap, score, vol in ready
+            ]
+
     # Volatility targeting + graduated drawdown de-risking
     avg_bar_vol = sum(x[3] for x in ready) / len(ready)
     bars_yr = 365.0 if (asset_class == AssetClassType.CRYPTO and timeframe == "1d") else (
@@ -209,13 +253,15 @@ def compute_live_target_weights(
         ivs = [1.0 / x[3] for x in long_cands]
         s_iv = sum(ivs)
         for (sym, _, _, _), iv in zip(long_cands, ivs):
-            weights[sym] = round(min(max_single_weight, long_budget * (iv / s_iv)), 4)
+            fm_scale = fm_scores[sym]["suggested_position_scale"] if sym in fm_scores else 1.0
+            weights[sym] = round(min(max_single_weight, long_budget * (iv / s_iv) * fm_scale), 4)
 
     if short_cands:
         ivs = [1.0 / x[3] for x in short_cands]
         s_iv = sum(ivs)
         for (sym, _, _, _), iv in zip(short_cands, ivs):
-            weights[sym] = round(-min(max_single_weight, short_budget * (iv / s_iv)), 4)
+            fm_scale = fm_scores[sym]["suggested_position_scale"] if sym in fm_scores else 1.0
+            weights[sym] = round(-min(max_single_weight, short_budget * (iv / s_iv) * fm_scale), 4)
 
     diagnostics = {
         "asset_class": asset_class.value,
@@ -230,6 +276,7 @@ def compute_live_target_weights(
                 "symbol": sym,
                 "score": round(score, 3),
                 "ml_score": round(ml_scores.get(sym, 0.0), 3) if ml_scores else None,
+                "fm_score": round(fm_scores[sym]["risk_adjusted_score"], 3) if sym in fm_scores else None,
                 "price": round(snap.close, 4),
                 "regime": snap.regime.value,
                 "target_weight": weights.get(sym, 0.0),
@@ -238,5 +285,6 @@ def compute_live_target_weights(
         ],
         "latest_prices": latest_prices,
         "ml_metrics": ml_diagnostics,
+        "foundation_models": fm_scores if fm_scores else None,
     }
     return weights, diagnostics
