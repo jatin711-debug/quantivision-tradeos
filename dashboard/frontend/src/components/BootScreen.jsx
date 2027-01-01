@@ -6,9 +6,9 @@
 
 import { useEffect, useState, useRef } from 'react';
 import { Check, Loader2, Cpu, Radio, ShieldCheck, ArrowRight, AlertCircle } from 'lucide-react';
+import { apiGet } from '../api/client';
+import { ApiTokenForm } from './ApiTokenForm';
 import { QuantiVisionMark } from './BrandLogo';
-
-const API_BASE = 'http://localhost:8000';
 
 const STAGES = [
     { id: 'feeds', label: 'Market Data & Orderbook Streams' },
@@ -113,7 +113,7 @@ const SubsystemRow = ({ index, label, detail, state }) => {
 
 export const BootScreen = ({ wsConnected, hasMarketData, onReady, onSkip }) => {
     const [boot, setBoot] = useState(null);
-    const [pollError, setPollError] = useState(false);
+    const [pollError, setPollError] = useState(null);
     // Deliberate staged reveal (0..4) so even warm-cache boots feel crisp & readable
     const [revealedStep, setRevealedStep] = useState(0);
     const [displayProgress, setDisplayProgress] = useState(6);
@@ -128,14 +128,12 @@ export const BootScreen = ({ wsConnected, hasMarketData, onReady, onSkip }) => {
 
         const poll = async () => {
             try {
-                const resp = await fetch(`${API_BASE}/api/boot/status`);
-                if (!resp.ok) throw new Error('boot status unavailable');
-                const data = await resp.json();
+                const data = await apiGet('/api/boot/status');
                 if (!active) return;
                 setBoot(data);
-                setPollError(false);
-            } catch {
-                if (active) setPollError(true);
+                setPollError(null);
+            } catch (err) {
+                if (active) setPollError(err);
             }
             if (active && !completedRef.current) {
                 timer = setTimeout(poll, 550);
@@ -253,7 +251,9 @@ export const BootScreen = ({ wsConnected, hasMarketData, onReady, onSkip }) => {
 
     const statusLine =
         pollError
-            ? 'Awaiting QuantiVision backend daemon on localhost:8000...'
+            ? pollError.status
+                ? pollError.message
+                : 'Waiting for the QuantiVision server...'
             : revealedStep >= 4
                 ? 'All subsystems nominal — launching workspace...'
                 : revealedStep === 3
@@ -387,6 +387,8 @@ export const BootScreen = ({ wsConnected, hasMarketData, onReady, onSkip }) => {
                             <div className="font-mono font-semibold mt-0.5 truncate">50 O(1) Causal</div>
                         </div>
                     </div>
+
+                    {pollError?.status === 401 && <ApiTokenForm />}
 
                     {/* Staged Subsystem Checklist */}
                     <div className="space-y-2">

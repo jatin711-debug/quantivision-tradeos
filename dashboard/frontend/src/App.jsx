@@ -59,11 +59,6 @@ const ViewFallback = () => (
     </div>
 );
 
-const WS_URLS = {
-    crypto: 'ws://localhost:8000/ws/crypto',
-    stocks: 'ws://localhost:8000/ws/stocks',
-};
-
 const InlineIndicatorStrip = ({ coinData }) => {
     const ind = coinData?.indicators || {};
     const fields = [
@@ -116,7 +111,7 @@ function App() {
         document.documentElement.setAttribute('data-theme', theme);
     }, [theme]);
 
-    const { sendMessage } = useWebSocket(WS_URLS[marketType]);
+    const { sendMessage } = useWebSocket(marketType);
 
     // Show institutional Boot / GPU Pre-Warm screen on initial launch until ready or skipped
     const hasMarketData = Object.keys(coins).length > 0;
@@ -149,7 +144,7 @@ function App() {
                     <div>
                         <h2 className="text-base font-semibold">QuantiVision Terminal</h2>
                         <p className="text-xs mt-1" style={{ color: 'var(--text-muted)' }}>
-                            Connecting to {marketType === 'stocks' ? 'US Equities' : 'Crypto'} stream on localhost:8000...
+                            Connecting to {marketType === 'stocks' ? 'US Equities' : 'Crypto'} live feed...
                         </p>
                     </div>
                     <div className="flex items-center justify-center gap-2">

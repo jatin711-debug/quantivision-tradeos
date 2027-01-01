@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { Bot, Check, Clock3, Minus, Pause, Play, ShieldCheck } from 'lucide-react';
+import { apiPost } from '../../api/client';
 import {
     selectActiveSymbol, selectCoins, selectGlobalStats, selectMarketType, setActiveSymbol,
 } from '../../store/tradingSlice';
@@ -43,14 +44,7 @@ function Controls({ market, stats, onViewChange }) {
         setBusy(true);
         setError('');
         try {
-            const res = await fetch('http://localhost:8000/api/automation', {
-                method: 'POST', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ market, ...changes }), signal: AbortSignal.timeout(10000),
-            });
-            const body = await res.json();
-            if (!res.ok || !body.ok || body.market !== market) {
-                throw new Error(typeof body.detail === 'string' ? body.detail : 'Unable to change paper settings');
-            }
+            await apiPost('/api/automation', { market, ...changes }, { signal: AbortSignal.timeout(10000) });
             setConfirm(false);
         } catch (err) {
             setError(err.message);
@@ -125,7 +119,7 @@ function Controls({ market, stats, onViewChange }) {
             <p className="text-[11px] flex gap-1.5 items-center" style={muted}>
                 <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
                 {enabled ? 'Pause to edit settings. ' : 'Settings persist across restarts. '}
-                Protective exits stay active while paused. Time stops count 96 completed {cfg.native_timeframe} bars.
+                Protective exits stay active while paused. Time stops count {cfg.max_holding_bars} completed {cfg.native_timeframe} bars.
             </p>
             {error && <div role="alert" className="text-xs price-down">{error}</div>}
         </div>

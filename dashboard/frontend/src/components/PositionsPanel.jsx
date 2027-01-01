@@ -5,31 +5,33 @@
 import { useState } from 'react';
 import { useSelector, useDispatch } from 'react-redux';
 import { Layers, X } from 'lucide-react';
+import { closePosition } from '../api/client';
 import {
     selectAllPositions,
     selectActiveSymbol,
+    selectGlobalStats,
     selectMarketType,
     setActiveSymbol,
 } from '../store/tradingSlice';
 import { formatPrice, formatSignedCurrency } from './ui';
-
-const API_BASE = 'http://localhost:8000';
 
 export const PositionsPanel = ({ sendMessage, compact = true }) => {
     const dispatch = useDispatch();
     const positions = useSelector(selectAllPositions);
     const activeSymbol = useSelector(selectActiveSymbol);
     const marketType = useSelector(selectMarketType);
+    const maxHoldingBars = useSelector(selectGlobalStats).automation?.max_holding_bars;
     const [closingSym, setClosingSym] = useState(null);
+    const [closeError, setCloseError] = useState(null);
 
     const handleClose = async (e, symbol) => {
         e.stopPropagation();
         setClosingSym(symbol);
+        setCloseError(null);
         try {
-            await fetch(`${API_BASE}/api/positions/${marketType}/${symbol}/close`, {
-                method: 'POST',
-            });
-            sendMessage?.({ action: 'close_position', symbol });
+            await closePosition(marketType, symbol);
+        } catch (err) {
+            setCloseError(`${symbol} was not closed: ${err.message}`);
         } finally {
             setClosingSym(null);
         }
@@ -49,6 +51,16 @@ export const PositionsPanel = ({ sendMessage, compact = true }) => {
                         <span className="panel-title">Open Positions</span>
                     </div>
                     <span className="pill pill-primary font-mono">{positions.length}</span>
+                </div>
+            )}
+
+            {closeError && (
+                <div
+                    role="alert"
+                    className="px-3 py-1.5 text-[11px] shrink-0"
+                    style={{ background: 'var(--accent-danger-soft)', color: 'var(--accent-danger)' }}
+                >
+                    {closeError}
                 </div>
             )}
 
@@ -82,7 +94,7 @@ export const PositionsPanel = ({ sendMessage, compact = true }) => {
                                             <div>{pos.symbol}</div>
                                             <div className="text-[10px] font-normal" style={{ color: 'var(--text-muted)' }}>
                                                 {String(pos.source || 'unknown').toUpperCase()}
-                                                {pos.source && pos.source !== 'unknown' ? ` · ${pos.bars_held ?? 0}/96b` : ''}
+                                                {pos.source && pos.source !== 'unknown' ? ` · ${pos.bars_held ?? 0}/${maxHoldingBars ?? '--'}b` : ''}
                                             </div>
                                         </td>
                                         <td>

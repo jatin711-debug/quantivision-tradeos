@@ -1,20 +1,21 @@
 /**
  * WebSocket Hook with Redux Integration
  * 
- * Connects to the trading server and dispatches updates to Redux store.
- * Supports dynamic URL switching for crypto/stocks servers.
+ * Connects to a market's live feed and dispatches updates to the Redux store.
+ * Switching market closes the old feed and opens the new one.
  */
 
 import { useEffect, useRef, useCallback } from 'react';
 import { useDispatch } from 'react-redux';
+import { feedConnection } from '../api/client';
 import { setConnected, updateFromWebSocket } from '../store/tradingSlice';
 
-export const useWebSocket = (url) => {
+export const useWebSocket = (market) => {
     const dispatch = useDispatch();
     const wsRef = useRef(null);
     const reconnectTimeoutRef = useRef(null);
     const reconnectAttempts = useRef(0);
-    const currentUrlRef = useRef(url);
+    const marketRef = useRef(market);
 
     const disconnect = useCallback(() => {
         if (reconnectTimeoutRef.current) {
@@ -34,9 +35,8 @@ export const useWebSocket = (url) => {
             wsRef.current.close();
         }
 
-        const endpoint = new URL(currentUrlRef.current);
-        endpoint.searchParams.set('stream', 'delta');
-        const ws = new WebSocket(endpoint);
+        const { url, protocols } = feedConnection(marketRef.current);
+        const ws = new WebSocket(url, protocols);
         wsRef.current = ws;
         let initialized = false;
         let watchdog;
@@ -53,7 +53,7 @@ export const useWebSocket = (url) => {
         ws.onclose = () => {
             clearTimeout(watchdog);
 
-            // Only reconnect if we're still supposed to be connected to this URL
+            // Only reconnect if we're still supposed to be connected to this feed
             if (wsRef.current === ws) {
                 dispatch(setConnected(false));
                 const delay = Math.min(1000 * Math.pow(2, reconnectAttempts.current), 30000);
@@ -85,12 +85,11 @@ export const useWebSocket = (url) => {
         };
     }, [dispatch]);
 
-    // Handle URL changes
+    // Handle market changes
     useEffect(() => {
-        if (url !== currentUrlRef.current) {
-            console.log('🔄 Switching WebSocket URL:', url);
+        if (market !== marketRef.current) {
             disconnect();
-            currentUrlRef.current = url;
+            marketRef.current = market;
             reconnectAttempts.current = 0;
         }
         connect();
@@ -98,7 +97,7 @@ export const useWebSocket = (url) => {
         return () => {
             disconnect();
         };
-    }, [url, connect, disconnect]);
+    }, [market, connect, disconnect]);
 
     const sendMessage = useCallback((msg) => {
         if (wsRef.current?.readyState === WebSocket.OPEN) {

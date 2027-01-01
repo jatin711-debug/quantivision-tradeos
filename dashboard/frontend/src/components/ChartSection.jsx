@@ -4,8 +4,8 @@
  * - True multi-timeframe + configurable X-days history via GET /api/candles/{market}/{symbol}
  *   seamlessly merged with live WebSocket candle ticks
  * - Unlimited Nautilus O(1) + Causal SMC / FVG / Volume Profile / Squeeze overlays
- * - AI Probabilistic Forecast Fan (Amazon Chronos-3 + Google TimesFM 2.5, 4 GB VRAM safe)
- *   with Chronos-3 Natural-Language Event Steering
+ * - AI Probabilistic Forecast Fan (Amazon Chronos-3 + Google TimesFM 3.0, 4 GB VRAM safe)
+ *   with an optional event note, applied by keyword
  * - Seamless Dark/Light theme switching
  */
 
@@ -33,6 +33,7 @@ import {
 } from 'lucide-react';
 import { TimeframeSelector } from './TimeframeSelector';
 import { Badge, formatPrice, formatPct, normalizeSignal } from './ui';
+import { apiGet, apiPost } from '../api/client';
 import { selectActiveCoinData, selectActiveSymbol, selectMarketType } from '../store/tradingSlice';
 import {
     selectViewTimeframe,
@@ -52,8 +53,6 @@ import {
     hitTestDrawings,
     computeAutoFibDrawing,
 } from './chart/drawingPrimitives';
-
-const API_BASE = 'http://localhost:8000';
 
 // Client-side LRU cache for historical candles (instant repeat timeframe/day/symbol switches)
 const CANDLE_CACHE = new Map();
@@ -321,8 +320,7 @@ export const ChartSection = () => {
     // Query local GPU/VRAM profile once when opening AI Forecast popover
     useEffect(() => {
         if (!forecastOpen || hwInfo) return;
-        fetch(`${API_BASE}/api/forecast/status`)
-            .then((r) => (r.ok ? r.json() : null))
+        apiGet('/api/forecast/status')
             .then((d) => {
                 if (d?.ok && d.hardware) setHwInfo(d.hardware);
             })
@@ -350,11 +348,10 @@ export const ChartSection = () => {
 
         const controller = new AbortController();
         setHistoryLoading(true);
-        fetch(
-            `${API_BASE}/api/candles/${marketType}/${encodeURIComponent(activeSymbol)}?timeframe=${encodeURIComponent(viewTimeframe)}&days=${lookbackDays}`,
+        apiGet(
+            `/api/candles/${marketType}/${encodeURIComponent(activeSymbol)}?timeframe=${encodeURIComponent(viewTimeframe)}&days=${lookbackDays}`,
             { signal: controller.signal }
         )
-            .then((r) => (r.ok ? r.json() : null))
             .then((data) => {
                 if (controller.signal.aborted) return;
                 if (data?.ok && Array.isArray(data.candles) && data.candles.length > 0) {
@@ -364,7 +361,7 @@ export const ChartSection = () => {
                     setHistoryState({ key: historyKey, candles: [] });
                 }
             })
-            .catch(() => {})
+            .catch(() => {}) // The chart falls back to candles from the live feed
             .finally(() => {
                 if (!controller.signal.aborted) setHistoryLoading(false);
             });
@@ -405,15 +402,7 @@ export const ChartSection = () => {
             if (chronosSize !== 'auto') {
                 payload.chronos_size = chronosSize;
             }
-            const resp = await fetch(`${API_BASE}/api/forecast`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload),
-            });
-            const data = await resp.json();
-            if (!resp.ok || !data?.ok) {
-                throw new Error(data?.detail || 'Forecast request failed');
-            }
+            const data = await apiPost('/api/forecast', payload);
             setForecastData(data.forecast);
             if (data.hardware) setHwInfo(data.hardware);
             setForecastOpen(false);
@@ -1322,7 +1311,7 @@ export const ChartSection = () => {
                         </button>
                     </div>
 
-                    {/* AI Forecast Popover (Chronos-3 + TimesFM 2.5 — 4 GB VRAM Safe) */}
+                    {/* AI Forecast Popover (Chronos-3 + TimesFM 3.0 — 4 GB VRAM Safe) */}
                     <div className="relative" ref={forecastMenuRef}>
                         <button
                             onClick={() => setForecastOpen((v) => !v)}
@@ -1431,7 +1420,7 @@ export const ChartSection = () => {
 
                                 <div>
                                     <label className="block text-[10px] mb-1" style={{ color: 'var(--text-muted)' }}>
-                                        Event / Macro Steering Note (Chronos-3)
+                                        Event note (keywords adjust the cone)
                                     </label>
                                     <input
                                         type="text"
@@ -1760,6 +1749,11 @@ export const ChartSection = () => {
                         {forecastData.text_steering_applied && (
                             <span className="px-1 rounded" style={{ background: 'rgba(139,92,246,0.18)', color: '#8b5cf6' }}>
                                 Steered
+                            </span>
+                        )}
+                        {!forecastData.commercial_use && (
+                            <span title={forecastData.license} style={{ color: 'var(--text-secondary)' }}>
+                                Non-commercial model
                             </span>
                         )}
                         <button

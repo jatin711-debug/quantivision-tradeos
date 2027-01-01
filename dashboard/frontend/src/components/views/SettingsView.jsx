@@ -17,12 +17,12 @@ import {
     Server,
     ExternalLink,
 } from 'lucide-react';
+import { apiGet, apiPost } from '../../api/client';
+import { ApiTokenForm } from '../ApiTokenForm';
 import { QuantiVisionMark } from '../BrandLogo';
 import { selectTheme, setTheme } from '../../store/themeSlice';
 import { selectGlobalStats } from '../../store/tradingSlice';
 import { selectViewTimeframe, setViewTimeframe, selectTimeframes } from '../../store/uiSlice';
-
-const API_BASE = 'http://localhost:8000';
 
 export const SettingsView = ({ onViewChange }) => {
     const dispatch = useDispatch();
@@ -44,12 +44,12 @@ export const SettingsView = ({ onViewChange }) => {
     const fetchStatus = useCallback(async () => {
         setLoadingBrokers(true);
         try {
-            const [bRes, sRes] = await Promise.all([
-                fetch(`${API_BASE}/api/live/brokers`),
-                fetch(`${API_BASE}/api/status`),
+            const [nextBrokers, nextStatus] = await Promise.all([
+                apiGet('/api/live/brokers'),
+                apiGet('/api/status'),
             ]);
-            if (bRes.ok) setBrokers(await bRes.json());
-            if (sRes.ok) setStatusInfo(await sRes.json());
+            setBrokers(nextBrokers);
+            setStatusInfo(nextStatus);
         } catch {
             // ignore network errors
         } finally {
@@ -78,21 +78,17 @@ export const SettingsView = ({ onViewChange }) => {
                 .split(',')
                 .map((s) => s.trim().toUpperCase())
                 .filter(Boolean);
-            const resp = await fetch(`${API_BASE}/api/live/rebalance`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    broker: rebalBroker,
-                    symbols: syms,
-                    timeframe: '1d',
-                    top_k_long: 3,
-                    use_ml: rebalUseMl,
-                    dry_run: true,
-                    allow_synthetic: true,
-                }),
+            const shorts = rebalBroker === 'binance';
+            const data = await apiPost('/api/live/rebalance', {
+                broker: rebalBroker,
+                symbols: syms,
+                timeframe: '1d',
+                top_k_long: 3,
+                bottom_k_short: shorts ? 2 : 0,
+                allow_shorting: shorts,
+                use_ml: rebalUseMl,
+                dry_run: true,
             });
-            const data = await resp.json();
-            if (!resp.ok) throw new Error(data.detail || 'Rebalance preview failed');
             setRebalOutput({ ok: true, data });
         } catch (err) {
             setRebalOutput({ ok: false, error: err.message });
@@ -171,6 +167,16 @@ export const SettingsView = ({ onViewChange }) => {
                                 </button>
                             ))}
                         </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-4 py-2" style={{ borderBottom: '1px solid var(--border-subtle)' }}>
+                        <div>
+                            <div className="text-xs font-medium">API Token</div>
+                            <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                Needed when the server sets DASHBOARD_API_TOKEN. Kept in this browser
+                            </div>
+                        </div>
+                        <ApiTokenForm />
                     </div>
 
                     <div className="flex items-center justify-between py-1">

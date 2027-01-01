@@ -6,9 +6,8 @@ import { useState, useMemo } from 'react';
 import { useSelector, useDispatch } from 'react-redux';
 import { Search, Plus, ArrowUpRight, ArrowDownRight, LineChart, Compass } from 'lucide-react';
 import { selectCoins, selectActiveSymbol, selectMarketType, setActiveSymbol } from '../../store/tradingSlice';
+import { apiPost } from '../../api/client';
 import { Badge, formatPrice, formatPct, normalizeSignal } from '../ui';
-
-const API_BASE = 'http://localhost:8000';
 
 export const MarketsView = ({ sendMessage, onOpenChart }) => {
     const dispatch = useDispatch();
@@ -52,13 +51,7 @@ export const MarketsView = ({ sendMessage, onOpenChart }) => {
         e.stopPropagation();
         setOrderMsg(null);
         try {
-            const resp = await fetch(`${API_BASE}/api/trade/manual`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ market: marketType, symbol: sym, side }),
-            });
-            const data = await resp.json();
-            if (!resp.ok) throw new Error(data.detail || 'Order rejected');
+            const data = await apiPost('/api/trade/manual', { market: marketType, symbol: sym, side });
             setOrderMsg({ ok: true, text: `Opened ${side} ${sym} @ ${formatPrice(data.position?.entry_price)}` });
             sendMessage?.({ action: 'switch_symbol', symbol: sym });
         } catch (err) {

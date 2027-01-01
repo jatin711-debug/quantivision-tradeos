@@ -8,11 +8,12 @@
 import { useState, useEffect, useCallback } from 'react';
 import { useSelector, useDispatch } from 'react-redux';
 import { ArrowUpRight, ArrowDownRight, X, CheckCircle2, AlertCircle, Loader2, RefreshCw, Database, Cloud } from 'lucide-react';
+import { apiGet, apiPost, closePosition as requestClose } from '../../api/client';
 import { selectActiveCoinData, selectActiveSymbol, selectMarketType, selectGlobalStats } from '../../store/tradingSlice';
 import { selectExecutionMode, setExecutionMode } from '../../store/uiSlice';
 import { formatPrice, formatSignedCurrency, normalizeSignal } from '../ui';
 
-const API_BASE = 'http://localhost:8000';
+const MIN_NOTIONAL_USD = 10;
 
 const toAlpacaPositionSym = (market, sym) => {
     const s = String(sym || '').toUpperCase();
@@ -46,11 +47,7 @@ export const QuickTrade = ({ sendMessage }) => {
     const fetchAlpacaState = useCallback(async () => {
         setLoadingAlpaca(true);
         try {
-            const resp = await fetch(`${API_BASE}/api/live/alpaca/state`);
-            if (resp.ok) {
-                const data = await resp.json();
-                setAlpacaState(data);
-            }
+            setAlpacaState(await apiGet('/api/live/alpaca/state'));
         } catch {
             // ignore transient network errors
         } finally {
@@ -84,17 +81,13 @@ export const QuickTrade = ({ sendMessage }) => {
                 execution_mode: executionMode,
             };
             if (isAlpaca) {
-                payload.notional_usd = Math.max(10, Number(notionalUsd) || 2000);
+                const notional = Number(notionalUsd);
+                if (!(notional >= MIN_NOTIONAL_USD)) {
+                    throw new Error(`Enter an order size of at least $${MIN_NOTIONAL_USD}`);
+                }
+                payload.notional_usd = notional;
             }
-            const resp = await fetch(`${API_BASE}/api/trade/manual`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload),
-            });
-            const data = await resp.json();
-            if (!resp.ok) {
-                throw new Error(data.detail || 'Order rejected');
-            }
+            const data = await apiPost('/api/trade/manual', payload);
             if (isAlpaca) {
                 const ord = data.alpaca_order || {};
                 setFeedback({
@@ -120,14 +113,7 @@ export const QuickTrade = ({ sendMessage }) => {
         setSubmitting('CLOSE');
         setFeedback(null);
         try {
-            const url = isAlpaca
-                ? `${API_BASE}/api/positions/${marketType}/${activeSymbol}/close?execution_mode=alpaca_paper`
-                : `${API_BASE}/api/positions/${marketType}/${activeSymbol}/close`;
-            const resp = await fetch(url, { method: 'POST' });
-            const data = await resp.json();
-            if (!resp.ok) {
-                throw new Error(data.detail || 'Close failed');
-            }
+            const data = await requestClose(marketType, activeSymbol, executionMode);
             if (isAlpaca) {
                 setFeedback({ ok: true, text: `Submitted Alpaca Paper liquidation for ${alpacaPosSym}` });
                 setTimeout(fetchAlpacaState, 600);
@@ -413,7 +399,7 @@ export const QuickTrade = ({ sendMessage }) => {
 
                 <div className="text-[10px] leading-snug" style={{ color: 'var(--text-muted)' }}>
                     {isAlpaca
-                        ? 'Routes live orders directly to Alpaca Paper API (PA3UEHZA73RD).'
+                        ? 'Sends orders to your Alpaca paper account. No real money.'
                         : 'Local simulator persisted in SQLite · ATR stop (2.0× SL / 3.5× TP).'}
                 </div>
 
