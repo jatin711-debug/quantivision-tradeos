@@ -920,6 +920,10 @@ fn portfolio_backtest_renders_attribution_and_rank_ic() {
     assert_eq!(app.lab.strategy, Strategy::PortfolioFactor);
     let factor_frame = snapshot(&app, 132, 38).unwrap();
     assert!(factor_frame.contains("PORTFOLIO") && factor_frame.contains("PNL ATTRIBUTION"));
+    assert!(
+        factor_frame.contains("1.640 (93% > 0)"),
+        "missing the Sharpe confidence\n{factor_frame}"
+    );
 
     app.execute("portfolio 90d ml").unwrap();
     assert_eq!(app.lab.strategy, Strategy::PortfolioMl);

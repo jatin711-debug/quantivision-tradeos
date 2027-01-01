@@ -385,6 +385,14 @@ pub(super) fn depth(f: &mut Frame, p: Palette, a: Rect, app: &App) {
     }
 }
 
+/// The ratio, and how likely it is to be more than luck.
+fn sharpe(report: &Report) -> String {
+    match report.sharpe_confidence_pct {
+        Some(pct) => format!("{:.3} ({pct:.0}% > 0)", report.sharpe_ratio),
+        None => format!("{:.3}", report.sharpe_ratio),
+    }
+}
+
 pub(super) fn backtest(f: &mut Frame, p: Palette, a: Rect, app: &App) {
     let spec = &app.lab;
     let setup = panel(f, p, Rect { height: 5, ..a }, "BACKTEST SETUP");
@@ -487,15 +495,7 @@ pub(super) fn backtest(f: &mut Frame, p: Palette, a: Rect, app: &App) {
         &format!("{:.2}%", report.max_drawdown_pct),
         p.text,
     );
-    pair(
-        f,
-        p,
-        left,
-        2,
-        "Sharpe",
-        &format!("{:.3}", report.sharpe_ratio),
-        p.text,
-    );
+    pair(f, p, left, 2, "Sharpe", &sharpe(report), p.text);
     pair(
         f,
         p,

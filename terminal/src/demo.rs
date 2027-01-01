@@ -273,6 +273,11 @@ fn report(spec: Backtest) -> Report {
         } else {
             1.12
         },
+        sharpe_confidence_pct: Some(if spec.strategy.is_portfolio() {
+            93.0
+        } else {
+            71.0
+        }),
         max_drawdown_pct: if spec.strategy.is_portfolio() {
             4.85
         } else {

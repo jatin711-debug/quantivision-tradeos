@@ -748,6 +748,9 @@ pub struct Report {
     pub total_return_pct: f64,
     #[serde(alias = "oos_avg_sharpe")]
     pub sharpe_ratio: f64,
+    /// Chance that the true Sharpe ratio is above zero. Older servers do not send it.
+    #[serde(alias = "oos_sharpe_confidence_pct")]
+    pub sharpe_confidence_pct: Option<f64>,
     #[serde(alias = "oos_max_drawdown_pct")]
     pub max_drawdown_pct: f64,
     #[serde(alias = "oos_total_trades")]

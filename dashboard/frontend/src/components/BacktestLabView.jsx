@@ -21,6 +21,17 @@ const DEFAULT_PORTFOLIOS = {
     crypto: 'BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,AVAXUSDT,LINKUSDT,ADAUSDT',
 };
 
+// How sure a Sharpe ratio is. Short or uneven records score low even when the ratio looks high.
+const SHARPE_PASS_PCT = 95;
+const SHARPE_HINT = `Chance that the true Sharpe ratio is above zero. ${SHARPE_PASS_PCT}% is the usual pass mark. Interest that idle cash would have earned is not deducted.`;
+
+const formatSigned = (amount) => `${amount < 0 ? '-' : '+'}${formatCurrency(Math.abs(amount))}`;
+
+const fundingHint = (coverage) => {
+    if (coverage == null) return 'Only perpetual futures pay or receive funding';
+    return `Paid (-) or received (+) on open positions. Rates known for ${coverage}% of the period.`;
+};
+
 /** Where the candles came from, so a simulated result is never mistaken for a real one. */
 const DataProvenance = ({ result }) => {
     const skipped = Object.entries(result.skipped_symbols || {});
@@ -258,7 +269,7 @@ export const BacktestLabView = () => {
 
             {rep && !isWF && (
                 <>
-                    <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-2.5">
+                    <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-9 gap-2.5">
                         {[
                             {
                                 label: 'Total Return',
@@ -268,15 +279,27 @@ export const BacktestLabView = () => {
                             {
                                 label: 'Sharpe Ratio',
                                 value: Number(rep.sharpe_ratio).toFixed(2),
-                                cls: rep.sharpe_ratio >= 1 ? 'price-up' : '',
+                                cls: '',
+                            },
+                            {
+                                label: 'Chance Sharpe > 0',
+                                value: `${Number(rep.sharpe_confidence_pct).toFixed(0)}%`,
+                                cls: rep.sharpe_confidence_pct >= SHARPE_PASS_PCT ? 'price-up' : '',
+                                hint: SHARPE_HINT,
                             },
                             { label: 'Max Drawdown', value: `${Number(rep.max_drawdown_pct).toFixed(2)}%`, cls: 'price-down' },
                             { label: 'Win Rate', value: `${Number(rep.win_rate_pct).toFixed(1)}%`, cls: '' },
                             { label: 'Profit Factor', value: Number(rep.profit_factor).toFixed(2), cls: '' },
                             { label: 'Maker / Taker', value: `${rep.maker_fills || 0} / ${rep.taker_fills || 0}`, cls: '' },
                             { label: 'Commissions', value: formatCurrency(rep.total_commissions), cls: '' },
+                            {
+                                label: 'Net Funding',
+                                value: rep.funding_coverage_pct == null ? 'None' : formatSigned(rep.net_funding),
+                                cls: '',
+                                hint: fundingHint(rep.funding_coverage_pct),
+                            },
                         ].map((kpi) => (
-                            <div key={kpi.label} className="surface-panel p-3">
+                            <div key={kpi.label} className="surface-panel p-3" title={kpi.hint}>
                                 <div className="text-[10px] uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
                                     {kpi.label}
                                 </div>
@@ -376,7 +399,7 @@ export const BacktestLabView = () => {
                     <div className="panel-title">
                         Purged Out-Of-Sample Walk-Forward ML Results ({rep.n_folds} Folds)
                     </div>
-                    <div className="grid grid-cols-2 md:grid-cols-5 gap-2.5">
+                    <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-2.5">
                         <div className="surface-subtle p-3">
                             <div className="text-[10px] uppercase" style={{ color: 'var(--text-muted)' }}>OOS Return</div>
                             <div className={`text-base font-mono font-bold mt-0.5 ${rep.oos_total_return_pct >= 0 ? 'price-up' : 'price-down'}`}>
@@ -386,6 +409,12 @@ export const BacktestLabView = () => {
                         <div className="surface-subtle p-3">
                             <div className="text-[10px] uppercase" style={{ color: 'var(--text-muted)' }}>OOS Avg Sharpe</div>
                             <div className="text-base font-mono font-bold mt-0.5">{rep.oos_avg_sharpe}</div>
+                        </div>
+                        <div className="surface-subtle p-3" title={SHARPE_HINT}>
+                            <div className="text-[10px] uppercase" style={{ color: 'var(--text-muted)' }}>Chance Sharpe &gt; 0</div>
+                            <div className={`text-base font-mono font-bold mt-0.5 ${rep.oos_sharpe_confidence_pct >= SHARPE_PASS_PCT ? 'price-up' : ''}`}>
+                                {Number(rep.oos_sharpe_confidence_pct).toFixed(0)}%
+                            </div>
                         </div>
                         <div className="surface-subtle p-3">
                             <div className="text-[10px] uppercase" style={{ color: 'var(--text-muted)' }}>
