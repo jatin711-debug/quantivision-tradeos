@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Sequence, Tuple
 import numpy as np
 from nautilus_trader.backtest.engine import BacktestEngine
 
+from nautilus_engine.backtest.significance import sharpe_confidence
 from nautilus_engine.timeframes import NANOS_PER_SECOND
 
 EquityHistory = List[Tuple[int, float, float]]   # (ts_ns, equity, drawdown fraction)
@@ -29,6 +30,7 @@ class PerformanceStats:
     calmar_ratio: float
     max_drawdown_pct: float
     volatility_annual_pct: float
+    sharpe_confidence_pct: float    # Chance that the true Sharpe ratio is above zero
 
 
 @dataclass(frozen=True)
@@ -44,13 +46,14 @@ class TradeStats:
 
 
 def performance_stats(
-    equity: Sequence[float], initial_capital: float, bars_per_year: float,
+    equity: Sequence[float], initial_capital: float, bars_per_year: float, trials: int = 1,
 ) -> PerformanceStats:
     """
     Statistics of a marked-to-market equity series.
 
     The final value is the last mark, so open positions count at market price.
-    The account balance would leave their unrealised profit or loss out.
+    The account balance would leave their unrealised profit or loss out. `trials`
+    is the number of variants tried, see `significance.sharpe_confidence`.
     """
     curve = np.asarray([initial_capital, *equity], dtype=float)
     final = float(curve[-1])
@@ -77,6 +80,7 @@ def performance_stats(
         calmar_ratio=round(annualized / max_drawdown, 3) if max_drawdown > 1e-6 else 0.0,
         max_drawdown_pct=round(max_drawdown * 100.0, 2),
         volatility_annual_pct=round(volatility * scale * 100.0, 2),
+        sharpe_confidence_pct=round(sharpe_confidence(returns, trials) * 100.0, 1),
     )
 
 
@@ -146,6 +150,10 @@ class CompoundedCurve:
                 "equity": round(self.equity, 2),
                 "drawdown_pct": round(drawdown * 100.0, 3),
             })
+
+    def sharpe_confidence_pct(self, trials: int = 1) -> float:
+        curve = np.asarray([self.initial_capital, *(p["equity"] for p in self.points)])
+        return round(sharpe_confidence(np.diff(curve) / curve[:-1], trials) * 100.0, 1)
 
     @property
     def total_return_pct(self) -> float:

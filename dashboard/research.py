@@ -18,8 +18,7 @@ from nautilus_engine.backtest.portfolio_runner import NautilusPortfolioRunner
 from nautilus_engine.backtest.runner import NautilusBacktestRunner
 from nautilus_engine.config import AssetClassType, BacktestSettings
 from nautilus_engine.data.catalog import MarketDataCatalog, data_source, is_synthetic
-from nautilus_engine.data.crypto_derivatives import align_derivatives_to_ohlcv, fetch_funding_history
-from nautilus_engine.data.universe import MIN_FUNDING_DAYS, load_universe
+from nautilus_engine.data.universe import funding_for_bars, load_universe
 from nautilus_engine.features.streaming import StreamingFeatureEngine
 from nautilus_engine.timeframes import timeframe_seconds
 
@@ -155,27 +154,25 @@ def backtest(catalog: MarketDataCatalog, req: BacktestRequest) -> Dict[str, Any]
             use_maker_entries=req.use_maker_entries,
         )
     )
+    funding = funding_for_bars(req.symbol, df) if asset_class == AssetClassType.CRYPTO else None
     if req.strategy == "ml_walkforward":
         folds = runner.run_walk_forward_ml(
-            symbol=req.symbol, df=df, asset_class=asset_class, timeframe=req.timeframe, n_folds=req.folds,
+            symbol=req.symbol, df=df, asset_class=asset_class, timeframe=req.timeframe,
+            n_folds=req.folds, funding=funding,
         )
         return {"mode": req.strategy, "report": asdict(folds), **provenance(df)}
 
     if req.strategy == "carry_trend":
-        funding = {}
-        if asset_class == AssetClassType.CRYPTO:
-            history = fetch_funding_history(req.symbol, days=max(MIN_FUNDING_DAYS, req.days))
-            funding = align_derivatives_to_ohlcv(df, history)
         report = runner.run_crypto_carry_trend(
             symbol=req.symbol,
             df=df,
             timeframe=req.timeframe,
-            derivatives_lookup=funding,
+            funding=funding,
             use_maker_entries=req.use_maker_entries,
         )
     else:
         report = runner.run_adaptive_regime(
-            symbol=req.symbol, df=df, asset_class=asset_class, timeframe=req.timeframe,
+            symbol=req.symbol, df=df, asset_class=asset_class, timeframe=req.timeframe, funding=funding,
         )
     return {
         "mode": req.strategy,
@@ -209,7 +206,7 @@ def portfolio_backtest(catalog: MarketDataCatalog, req: PortfolioBacktestRequest
         "data_by_symbol": universe.frames,
         "asset_class": asset_class,
         "timeframe": req.timeframe,
-        "derivatives_by_symbol": universe.funding,
+        "funding": universe.funding,
         "top_k_long": req.top_k_long,
         "bottom_k_short": req.bottom_k_short,
         "rebalance_every_bars": req.rebalance_every_bars,

@@ -1,9 +1,13 @@
 """
-Alpaca Paper & Live execution for US equities.
+Alpaca Paper & Live execution for US equities and spot crypto.
 
 `AlpacaBrokerClient` is the REST client, `AlpacaLiveExecutor` the portfolio
 reconciler built on it. The live endpoint moves real money and additionally
 requires TRADING_MODE=live for rebalances.
+
+Coins are written as pairs ("BTC/USD"), which is how this module tells them from
+stocks. Equity strategies leave coins in the account alone. To trade them as
+well, use `AlpacaMultiAssetClient`.
 """
 
 from __future__ import annotations
@@ -11,6 +15,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Collection, Dict, List, Optional, Union
+from urllib.parse import quote
 
 import requests
 
@@ -30,9 +35,17 @@ from nautilus_engine.live.reconcile import PortfolioReconciler
 NOT_CONFIGURED = "Alpaca credentials are not configured"
 MAX_LISTED_ORDERS = 500
 
+# Coins trade around the clock, so Alpaca has no "day" orders for them
+CRYPTO_TIME_IN_FORCE = "gtc"
+
 # Entries are sized in whole shares. Fractional holdings can still be closed in full.
 EQUITY_RULES = SymbolRules(
     tick_size=Decimal("0.01"), qty_step=Decimal(1), min_notional=1.0, fractional_close=True,
+)
+# Dry runs only. Live runs ask Alpaca for each coin's own increments.
+OFFLINE_CRYPTO_RULES = SymbolRules(
+    tick_size=Decimal("0.01"), qty_step=Decimal("0.0001"), min_qty=Decimal("0.0001"),
+    min_notional=1.0, fractional_close=True,
 )
 
 
@@ -126,16 +139,32 @@ class AlpacaBrokerClient:
         }
 
     def symbol_rules(self, symbols: List[str]) -> Dict[str, SymbolRules]:
-        return {symbol: EQUITY_RULES for symbol in symbols}
+        return {s: self._crypto_rules(s) if is_pair(s) else EQUITY_RULES for s in symbols}
 
-    offline_symbol_rules = symbol_rules
+    def offline_symbol_rules(self, symbols: List[str]) -> Dict[str, SymbolRules]:
+        return {s: OFFLINE_CRYPTO_RULES if is_pair(s) else EQUITY_RULES for s in symbols}
+
+    def _crypto_rules(self, pair: str) -> SymbolRules:
+        asset = self._trading("GET", f"/v2/assets/{quote(pair, safe='')}")
+        if not asset.get("tradable"):
+            raise BrokerError(f"{pair} cannot be traded on this account")
+        return SymbolRules(
+            tick_size=Decimal(str(asset["price_increment"])),
+            qty_step=Decimal(str(asset["min_trade_increment"])),
+            min_qty=Decimal(str(asset["min_order_size"])),
+            min_notional=1.0,
+            fractional_close=True,
+        )
 
     # ------------------------------------------------------------------
     # Market data
     # ------------------------------------------------------------------
 
     def quotes(self, symbols: List[str]) -> Dict[str, Quote]:
-        return {s: Quote(q["bid"], q["ask"]) for s, q in self.get_latest_quotes(symbols).items()}
+        pairs = [s for s in symbols if is_pair(s)]
+        found = self.get_latest_quotes([s for s in symbols if not is_pair(s)])
+        found.update(self.get_latest_crypto_quotes(pairs))
+        return {s: Quote(q["bid"], q["ask"]) for s, q in found.items()}
 
     def get_latest_quotes(self, symbols: List[str]) -> Dict[str, Dict[str, float]]:
         return self._latest_quotes(
@@ -201,12 +230,13 @@ class AlpacaBrokerClient:
             qty=order.qty,
             order_type=order.order_type,
             limit_price=order.limit_price,
+            time_in_force=CRYPTO_TIME_IN_FORCE if is_pair(order.symbol) else "day",
         )
         return str(result.get("id", ""))
 
     def cancel_open_orders(self, symbols: Collection[str]) -> None:
         def open_orders() -> List[Dict[str, Any]]:
-            return [o for o in self.list_orders() if str(o["symbol"]).upper() in symbols]
+            return [o for o in self.list_orders() if _listed_symbol(o) in symbols]
 
         for order in open_orders():
             try:
@@ -216,7 +246,7 @@ class AlpacaBrokerClient:
             except BrokerError:
                 pass    # Filled or already being cancelled. The check below decides.
         if not wait_until(lambda: not open_orders()):
-            left = sorted({str(o["symbol"]) for o in open_orders()})
+            left = sorted({_listed_symbol(o) for o in open_orders()})
             raise BrokerError(f"Orders are still open after cancelling: {', '.join(left)}")
 
     def close_position(self, symbol: str) -> Dict[str, Any]:
@@ -279,11 +309,35 @@ class AlpacaBrokerClient:
         return resp.json() if resp.content else None
 
 
+class AlpacaMultiAssetClient(AlpacaBrokerClient):
+    """Also places orders in coins. Alpaca holds them unleveraged and long only."""
+
+    supports_shorting = False
+
+    def holdings(self) -> Dict[str, Holding]:
+        return {
+            _listed_symbol(p): Holding(
+                _listed_symbol(p), p["qty"], p["current_price"], tradable=p["asset_class"] in ("us_equity", "crypto"),
+            )
+            for p in self.list_positions().values()
+        }
+
+
 class AlpacaLiveExecutor(PortfolioReconciler):
     """Reconciles an Alpaca account with the cross-sectional equity strategy."""
 
     def __init__(self, client: Optional[AlpacaBrokerClient] = None, **kwargs: Any):
         super().__init__(client or AlpacaBrokerClient(), **kwargs)
+
+
+def is_pair(symbol: str) -> bool:
+    return "/" in symbol
+
+
+def _listed_symbol(item: Dict[str, Any]) -> str:
+    """Symbol of a position or order. Alpaca reports coins as BTC/USD or, in older formats, BTCUSD."""
+    symbol = str(item["symbol"]).upper()
+    return _crypto_pair(symbol) if item.get("asset_class") == "crypto" else symbol
 
 
 def _crypto_pair(symbol: str) -> str:

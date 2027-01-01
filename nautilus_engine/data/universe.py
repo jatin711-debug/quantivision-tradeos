@@ -3,20 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Sequence
 
 import pandas as pd
 
 from nautilus_engine.config import AssetClassType
 from nautilus_engine.data.catalog import MarketDataCatalog, is_synthetic
-from nautilus_engine.data.crypto_derivatives import (
-    align_derivatives_to_ohlcv,
-    fetch_funding_history,
-)
+from nautilus_engine.data.crypto_derivatives import fetch_funding_history
 
 MIN_FUNDING_DAYS = 90
-
-FundingLookup = Dict[int, Tuple[float, float, float]]   # bar open ns -> (annual %, z-score, premium bps)
 
 
 @dataclass
@@ -24,7 +19,7 @@ class Universe:
     """Closed candles per symbol, and the reason each other symbol was left out."""
 
     frames: Dict[str, pd.DataFrame] = field(default_factory=dict)
-    funding: Dict[str, FundingLookup] = field(default_factory=dict)
+    funding: Dict[str, pd.DataFrame] = field(default_factory=dict)  # See fetch_funding_history
     skipped: Dict[str, str] = field(default_factory=dict)
 
     @property
@@ -35,6 +30,14 @@ class Universe:
         self.frames.pop(symbol, None)
         self.funding.pop(symbol, None)
         self.skipped[symbol] = reason
+
+
+def funding_for_bars(symbol: str, bars: pd.DataFrame) -> pd.DataFrame:
+    """Funding over the life of `bars`, and long enough before now for a z-score. Empty for simulated bars."""
+    if is_synthetic(bars) or bars.empty:
+        return pd.DataFrame()
+    age = pd.Timestamp.now(tz="UTC") - bars.index[0]
+    return fetch_funding_history(symbol, days=max(MIN_FUNDING_DAYS, age.days + 1))
 
 
 def load_universe(
@@ -68,7 +71,7 @@ def load_universe(
             continue
         universe.frames[symbol] = df
         if asset_class == AssetClassType.CRYPTO and with_funding:
-            funding = fetch_funding_history(symbol, days=max(MIN_FUNDING_DAYS, days))
+            funding = funding_for_bars(symbol, df)
             if not funding.empty:
-                universe.funding[symbol] = align_derivatives_to_ohlcv(df, funding)
+                universe.funding[symbol] = funding
     return universe

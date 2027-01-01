@@ -208,7 +208,7 @@ def _fetch_alpaca_bars(
         "start": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "end": end.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "feed": settings.alpaca_data_feed,
-        "adjustment": "split",
+        "adjustment": "all",       # Splits and dividends, like the Yahoo fallback
         "limit": 10_000,
     }
     rows: List[Dict[str, Any]] = []

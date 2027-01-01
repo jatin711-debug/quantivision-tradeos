@@ -23,8 +23,9 @@ from nautilus_engine.backtest.metrics import (
     total_commissions,
     trade_stats,
 )
-from nautilus_engine.backtest.runner import WALK_FORWARD_WARMUP_BARS
+from nautilus_engine.backtest.runner import WALK_FORWARD_WARMUP_BARS, describe_funding
 from nautilus_engine.config import AssetClassType, BacktestSettings
+from nautilus_engine.data.crypto_derivatives import align_derivatives_to_ohlcv, funding_coverage
 from nautilus_engine.ml.cross_sectional_ranker import (
     CrossSectionalMLConfig,
     PurgedCrossSectionalRanker,
@@ -34,7 +35,7 @@ from nautilus_engine.strategies.cross_sectional_portfolio import (
     CrossSectionalPortfolioConfig,
 )
 from nautilus_engine.timeframes import bars_per_year
-from nautilus_engine.trading.allocation import AllocationConfig, FundingPoint
+from nautilus_engine.trading.allocation import AllocationConfig
 
 MIN_WARMUP_BARS = 65
 MAX_SERIALIZED_TRADES = 100
@@ -56,6 +57,7 @@ class PortfolioBacktestReport:
     calmar_ratio: float
     max_drawdown_pct: float
     volatility_annual_pct: float
+    sharpe_confidence_pct: float        # Chance that the true Sharpe ratio is above zero
     total_trades: int
     win_rate_pct: float
     profit_factor: float
@@ -65,7 +67,9 @@ class PortfolioBacktestReport:
     rebalance_count: int
     kill_switch_triggered: bool
     kill_switch_reason: str
-    pnl_by_symbol: Dict[str, float] = field(default_factory=dict)
+    net_funding: float = 0.0            # Negative when more was paid than received
+    funding_coverage_pct: Optional[float] = None    # None: no funding in this market
+    pnl_by_symbol: Dict[str, float] = field(default_factory=dict)   # Funding included
     equity_curve: List[Dict[str, Any]] = field(default_factory=list)
     trades: List[Dict[str, Any]] = field(default_factory=list)
 
@@ -86,12 +90,14 @@ class PortfolioBacktestReport:
             f"Total Return:         {self.total_return_pct:+.2f}%",
             f"Annualized Return:    {self.annualized_return_pct:+.2f}%",
             f"Sharpe / Sortino:     {self.sharpe_ratio:.2f} / {self.sortino_ratio:.2f}",
+            f"Sharpe above zero?    {self.sharpe_confidence_pct:.1f}% likely (95% is the usual pass mark)",
             f"Calmar / Max DD:      {self.calmar_ratio:.2f} / {self.max_drawdown_pct:.2f}%",
             f"Annual Volatility:    {self.volatility_annual_pct:.2f}%",
             "-" * 72,
             f"Closed Positions:     {self.total_trades} (Win Rate: {self.win_rate_pct:.1f}%, PF: {self.profit_factor:.2f})",
             f"Rebalances:           {self.rebalance_count} | Maker / Taker Fills: {self.maker_fills} / {self.taker_fills}",
             f"Total Commissions:    ${self.total_commissions:,.2f}",
+            f"Net Funding:          {describe_funding(self.net_funding, self.funding_coverage_pct)}",
             f"Kill Switch:          {self.kill_switch_triggered} ({self.kill_switch_reason or 'OK'})",
             "-" * 72,
             "P&L Attribution by Symbol:",
@@ -113,7 +119,7 @@ class NautilusPortfolioRunner:
         data_by_symbol: Dict[str, pd.DataFrame],
         asset_class: AssetClassType,
         timeframe: str = "1d",
-        derivatives_by_symbol: Optional[Dict[str, Dict[int, FundingPoint]]] = None,
+        funding: Optional[Mapping[str, pd.DataFrame]] = None,
         top_k_long: int = 3,
         bottom_k_short: int = 2,
         rebalance_every_bars: int = 5,
@@ -124,9 +130,14 @@ class NautilusPortfolioRunner:
         warmup_bars: int = MIN_WARMUP_BARS,
         evaluation_start: Optional[pd.Timestamp] = None,
     ) -> PortfolioBacktestReport:
-        """Backtest one basket. Bars before `evaluation_start` are left out of the statistics."""
+        """
+        Backtest one basket. Bars before `evaluation_start` are left out of the statistics.
+
+        `funding` holds the history from `fetch_funding_history` per symbol.
+        """
         frames = _overlapping_frames(data_by_symbol, min_bars=warmup_bars + 10)
-        setup = build_backtest(self.settings, frames, asset_class, timeframe)
+        funding = funding or {}
+        setup = build_backtest(self.settings, frames, asset_class, timeframe, funding=funding)
         try:
             strategy = CrossSectionalAlphaStrategy(
                 config=CrossSectionalPortfolioConfig(
@@ -147,12 +158,22 @@ class NautilusPortfolioRunner:
                     allow_shorting=allow_shorting,
                     ml_blend_weight=ml_blend_weight,
                 ),
-                derivatives_by_symbol=derivatives_by_symbol,
+                derivatives_by_symbol={
+                    symbol: align_derivatives_to_ohlcv(frames[symbol], history)
+                    for symbol, history in funding.items() if symbol in frames
+                },
                 ml_ranker=ml_ranker,
             )
             setup.engine.add_strategy(strategy)
             setup.engine.run()
-            return self._report(setup, strategy, list(frames), asset_class, timeframe, evaluation_start)
+            report = self._report(setup, strategy, list(frames), asset_class, timeframe, evaluation_start)
+            if self.settings.trades_perpetuals(asset_class):
+                covered = [
+                    funding_coverage(funding.get(symbol), df.index[0], df.index[-1])
+                    for symbol, df in frames.items()
+                ]
+                report.funding_coverage_pct = round(float(np.mean(covered)) * 100.0, 1)
+            return report
         finally:
             setup.engine.dispose()
 
@@ -171,6 +192,7 @@ class NautilusPortfolioRunner:
             [equity for _, equity, _ in history],
             self.settings.initial_capital,
             bars_per_year(asset_class, timeframe),
+            self.settings.trials,
         )
         trades = trade_stats([t["realized_pnl"] for t in strategy.completed_trades])
         return PortfolioBacktestReport(
@@ -188,7 +210,11 @@ class NautilusPortfolioRunner:
             rebalance_count=strategy.rebalance_count,
             kill_switch_triggered=strategy.kill_switch_active,
             kill_switch_reason=strategy.kill_switch_reason,
-            pnl_by_symbol={k: round(v, 2) for k, v in strategy.pnl_by_symbol.items()},
+            net_funding=round(setup.funding_received(), 2),
+            pnl_by_symbol={
+                symbol: round(pnl + setup.funding_received(symbol), 2)
+                for symbol, pnl in strategy.pnl_by_symbol.items()
+            },
             equity_curve=curve_points(history),
             trades=strategy.completed_trades,
         )
@@ -198,7 +224,7 @@ class NautilusPortfolioRunner:
         data_by_symbol: Dict[str, pd.DataFrame],
         asset_class: AssetClassType,
         timeframe: str = "1d",
-        derivatives_by_symbol: Optional[Dict[str, Dict[int, FundingPoint]]] = None,
+        funding: Optional[Mapping[str, pd.DataFrame]] = None,
         n_folds: int = 3,
         train_ratio: float = 0.55,
         embargo_bars: int = 12,
@@ -227,7 +253,7 @@ class NautilusPortfolioRunner:
         folds: List[Dict[str, Any]] = []
         curve = CompoundedCurve(self.settings.initial_capital)
         total_trades = total_wins = 0
-        commissions = 0.0
+        commissions = net_funding = 0.0
 
         for fold_idx in range(n_folds):
             train_end = init_train_end + fold_idx * fold_size
@@ -253,7 +279,7 @@ class NautilusPortfolioRunner:
                 data_by_symbol=evaluation,
                 asset_class=asset_class,
                 timeframe=timeframe,
-                derivatives_by_symbol=derivatives_by_symbol,
+                funding=funding,
                 top_k_long=top_k_long,
                 bottom_k_short=bottom_k_short,
                 rebalance_every_bars=rebalance_every_bars,
@@ -268,6 +294,7 @@ class NautilusPortfolioRunner:
             total_trades += report.total_trades
             total_wins += sum(t["realized_pnl"] > 0 for t in report.trades)
             commissions += report.total_commissions
+            net_funding += report.net_funding
             folds.append(
                 {
                     "fold": fold_idx + 1,
@@ -298,7 +325,9 @@ class NautilusPortfolioRunner:
             "oos_max_drawdown_pct": curve.max_drawdown_pct,
             "oos_total_trades": total_trades,
             "oos_win_rate_pct": round(total_wins / total_trades * 100.0, 2) if total_trades else 0.0,
+            "oos_sharpe_confidence_pct": curve.sharpe_confidence_pct(self.settings.trials),
             "total_commissions": round(commissions, 2),
+            "net_funding": round(net_funding, 2),
             "folds": folds,
             "equity_curve": thin_curve(curve.points),
         }

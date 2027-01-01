@@ -4,6 +4,7 @@ Deterministic NautilusTrader backtests and purged walk-forward ML validation.
 - Runs the same strategy classes as the live TradingNode
 - Charges maker/taker fees and the bid-ask spread, with slippage and latency
 - Accounts for long and short positions on a margin account
+- Pays and collects funding on perpetual futures
 - Walk-forward folds are measured only on bars the model never saw
 """
 
@@ -25,6 +26,7 @@ from nautilus_engine.backtest.metrics import (
     trade_stats,
 )
 from nautilus_engine.config import AssetClassType, BacktestSettings
+from nautilus_engine.data.crypto_derivatives import align_derivatives_to_ohlcv, funding_coverage
 from nautilus_engine.ml.alpha_model import AlphaModelConfig, PurgedAlphaEnsemble
 from nautilus_engine.strategies.adaptive_regime_strategy import (
     AdaptiveRegimeConfig,
@@ -65,6 +67,7 @@ class BacktestReport:
     calmar_ratio: float
     max_drawdown_pct: float
     volatility_annual_pct: float
+    sharpe_confidence_pct: float        # Chance that the true Sharpe ratio is above zero
     total_trades: int
     winning_trades: int
     losing_trades: int
@@ -79,6 +82,8 @@ class BacktestReport:
     kill_switch_reason: str
     maker_fills: int = 0
     taker_fills: int = 0
+    net_funding: float = 0.0            # Negative when more was paid than received
+    funding_coverage_pct: Optional[float] = None    # None: no funding in this market
     trades: List[Dict[str, Any]] = field(default_factory=list)
     equity_curve: List[Dict[str, Any]] = field(default_factory=list)
     telemetry: List[Dict[str, Any]] = field(default_factory=list)
@@ -100,6 +105,7 @@ class BacktestReport:
             f"Total Return:         {self.total_return_pct:+.2f}%",
             f"Annualized Return:    {self.annualized_return_pct:+.2f}%",
             f"Sharpe / Sortino:     {self.sharpe_ratio:.2f} / {self.sortino_ratio:.2f}",
+            f"Sharpe above zero?    {self.sharpe_confidence_pct:.1f}% likely (95% is the usual pass mark)",
             f"Calmar / Max DD:      {self.calmar_ratio:.2f} / {self.max_drawdown_pct:.2f}%",
             f"Annual Volatility:    {self.volatility_annual_pct:.2f}%",
             "-" * 68,
@@ -109,6 +115,7 @@ class BacktestReport:
             f"Avg Win / Avg Loss:   ${self.avg_win:,.2f} / ${self.avg_loss:,.2f}",
             f"Expectancy / Trade:   ${self.expectancy:,.2f}",
             f"Total Commissions:    ${self.total_commissions:,.2f}",
+            f"Net Funding:          {describe_funding(self.net_funding, self.funding_coverage_pct)}",
             f"Maker / Taker Fills:  {self.maker_fills} / {self.taker_fills}",
             f"Blocked by Gate:      {self.blocked_signals}",
             f"Kill Switch Trigger:  {self.kill_switch_triggered} ({self.kill_switch_reason or 'OK'})",
@@ -131,6 +138,7 @@ class WalkForwardReport:
     oos_total_trades: int
     oos_win_rate_pct: float
     oos_max_drawdown_pct: float
+    oos_sharpe_confidence_pct: float    # Chance that the true Sharpe ratio is above zero
     folds: List[Dict[str, Any]] = field(default_factory=list)
 
 
@@ -150,6 +158,7 @@ class NautilusBacktestRunner:
         timeframe: Optional[str] = None,
         strategy_overrides: Optional[Dict[str, Any]] = None,
         include_telemetry: bool = True,
+        funding: Optional[pd.DataFrame] = None,
     ) -> BacktestReport:
         """Run deterministic backtest with AdaptiveRegimeStrategy."""
         return self._run(
@@ -159,6 +168,7 @@ class NautilusBacktestRunner:
             maker_entries=self.settings.use_maker_entries,
             strategy_overrides=strategy_overrides,
             include_telemetry=include_telemetry,
+            funding=funding,
         )
 
     def run_crypto_carry_trend(
@@ -166,21 +176,23 @@ class NautilusBacktestRunner:
         symbol: str,
         df: pd.DataFrame,
         timeframe: Optional[str] = None,
-        derivatives_lookup: Optional[Dict[int, tuple]] = None,
+        funding: Optional[pd.DataFrame] = None,
         use_maker_entries: bool = True,
         strategy_overrides: Optional[Dict[str, Any]] = None,
         include_telemetry: bool = True,
     ) -> BacktestReport:
-        """Run deterministic CryptoCarryTrendStrategy with its funding/basis filter."""
+        """Run CryptoCarryTrendStrategy. `funding` drives its filter and is settled on its positions."""
+        lookup = align_derivatives_to_ohlcv(df, funding)
         return self._run(
             symbol, df, AssetClassType.CRYPTO, timeframe,
             make_strategy=lambda kw: CryptoCarryTrendStrategy(
-                config=CryptoCarryTrendConfig(**kw), derivatives_lookup=derivatives_lookup,
+                config=CryptoCarryTrendConfig(**kw), derivatives_lookup=lookup,
             ),
             strategy_name=f"CryptoCarryTrendStrategy ({'Maker-First' if use_maker_entries else 'Taker'})",
             maker_entries=use_maker_entries,
             strategy_overrides=strategy_overrides,
             include_telemetry=include_telemetry,
+            funding=funding,
         )
 
     def run_ml_strategy(
@@ -193,6 +205,7 @@ class NautilusBacktestRunner:
         strategy_overrides: Optional[Dict[str, Any]] = None,
         include_telemetry: bool = True,
         evaluation_start: Optional[pd.Timestamp] = None,
+        funding: Optional[pd.DataFrame] = None,
     ) -> BacktestReport:
         """Run deterministic Nautilus backtest using a pre-trained PurgedAlphaEnsemble."""
         return self._run(
@@ -204,6 +217,7 @@ class NautilusBacktestRunner:
             include_telemetry=include_telemetry,
             evaluation_start=evaluation_start,
             ml_metrics=model.metrics.to_dict(),
+            funding=funding,
         )
 
     def run_walk_forward_ml(
@@ -217,6 +231,7 @@ class NautilusBacktestRunner:
         embargo_bars: int = 16,
         warmup_bars: int = WALK_FORWARD_WARMUP_BARS,
         model_config: Optional[AlphaModelConfig] = None,
+        funding: Optional[pd.DataFrame] = None,
     ) -> WalkForwardReport:
         """
         Strictly Out-Of-Sample Purged Walk-Forward ML Backtest.
@@ -262,6 +277,7 @@ class NautilusBacktestRunner:
                 strategy_overrides={"warmup_bars": test_start - warmup_start},
                 include_telemetry=False,
                 evaluation_start=df.index[test_start],
+                funding=funding,
             )
             curve.append(report.equity_curve)
             total_trades += report.total_trades
@@ -295,6 +311,7 @@ class NautilusBacktestRunner:
             oos_total_trades=total_trades,
             oos_win_rate_pct=round(total_wins / total_trades * 100.0, 2) if total_trades else 0.0,
             oos_max_drawdown_pct=curve.max_drawdown_pct,
+            oos_sharpe_confidence_pct=curve.sharpe_confidence_pct(self.settings.trials),
             folds=folds,
         )
 
@@ -312,11 +329,14 @@ class NautilusBacktestRunner:
         include_telemetry: bool,
         evaluation_start: Optional[pd.Timestamp] = None,
         ml_metrics: Optional[Dict[str, Any]] = None,
+        funding: Optional[pd.DataFrame] = None,
     ) -> BacktestReport:
         """Build the engine, run one strategy over it and report."""
         ac = asset_class or self.settings.asset_class
         tf = timeframe or self.settings.bar_timeframe
-        setup = build_backtest(self.settings, {symbol: df}, ac, tf)
+        setup = build_backtest(
+            self.settings, {symbol: df}, ac, tf, funding={symbol: funding} if funding is not None else None,
+        )
         try:
             strategy = make_strategy({
                 "instrument_id": str(setup.instruments[symbol].id),
@@ -329,9 +349,13 @@ class NautilusBacktestRunner:
             })
             setup.engine.add_strategy(strategy)
             setup.engine.run()
-            return self._report(
+            report = self._report(
                 setup, strategy, symbol, ac, tf, strategy_name, len(df), evaluation_start, ml_metrics,
             )
+            if self.settings.trades_perpetuals(ac):
+                covered = funding_coverage(funding, df.index[0], df.index[-1])
+                report.funding_coverage_pct = round(covered * 100.0, 1)
+            return report
         finally:
             setup.engine.dispose()
 
@@ -353,6 +377,7 @@ class NautilusBacktestRunner:
             [equity for _, equity, _ in history],
             self.settings.initial_capital,
             bars_per_year(asset_class, timeframe),
+            self.settings.trials,
         )
         trades = trade_stats([t["realized_pnl"] for t in strategy.completed_trades])
         return BacktestReport(
@@ -377,11 +402,19 @@ class NautilusBacktestRunner:
             kill_switch_reason=strategy.kill_switch_reason,
             maker_fills=strategy.maker_fills,
             taker_fills=strategy.taker_fills,
+            net_funding=round(setup.funding_received(), 2),
             trades=strategy.completed_trades,
             equity_curve=curve_points(history),
             telemetry=[_telemetry_row(e) for e in strategy.telemetry_history[-MAX_TELEMETRY_BARS:]],
             ml_metrics=ml_metrics,
         )
+
+
+def describe_funding(net_funding: float, coverage_pct: Optional[float]) -> str:
+    if coverage_pct is None:
+        return "none in this market"
+    gap = "" if coverage_pct >= 99.0 else f" (rates for only {coverage_pct:.0f}% of the period)"
+    return f"${net_funding:+,.2f}{gap}"
 
 
 def _telemetry_row(event: TelemetryEvent) -> Dict[str, Any]:

@@ -110,8 +110,13 @@ class BacktestSettings:
     allow_shorting: bool = True
     use_maker_entries: bool = False           # Market/IOC by default for conservative backtest fills
     cost_profile: Optional[ExecutionCostProfile] = None
+    trials: int = 1                           # Variants tried so far. Raises the bar for the Sharpe ratio
     # Backtests obey the same configured limits as paper and live trading.
     risk: RiskGuardrailConfig = field(default_factory=lambda: get_settings().risk)
+
+    def trades_perpetuals(self, asset_class: Optional[AssetClassType] = None) -> bool:
+        """Perpetual futures pay or receive funding. Spot and equities do not."""
+        return (asset_class or self.asset_class) == AssetClassType.CRYPTO and self.use_futures_fees
 
     def resolved_cost_profile(self, asset_class: Optional[AssetClassType] = None) -> ExecutionCostProfile:
         if self.cost_profile is not None:

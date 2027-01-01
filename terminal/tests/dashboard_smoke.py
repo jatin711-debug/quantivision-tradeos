@@ -45,7 +45,7 @@ def exercise(directory: Path, *, release: bool) -> None:
         }:
             os.environ[name] = ""
 
-    from dashboard import broker_api, research
+    from dashboard import broker_api
     from dashboard.nautilus_server import app, hub
     from nautilus_engine.data.catalog import generate_synthetic_ohlcv
     from nautilus_engine.live.paper import PaperTrade
@@ -57,14 +57,7 @@ def exercise(directory: Path, *, release: bool) -> None:
         price = 50_000 if asset_class.value == "crypto" else 200
         return generate_synthetic_ohlcv(1200 if symbol == "ETHUSDT" else 500, price, timeframe)
 
-    # The carry strategy also loads funding rates independently of the catalog.
-    def funding(symbol: str, *, days: int):
-        assert symbol == "BTCUSDT" and days >= 90
-        frame = generate_synthetic_ohlcv(500, 50_000, "15m").iloc[::32]
-        return frame.assign(funding_ann_pct=7.5, perp_premium_bps=1.0)
-
     hub.catalog.load_ohlcv = bars
-    research.fetch_funding_history = funding
     for market, symbol, interval in [("crypto", "BTCUSDT", "1m"), ("stocks", "AAPL", "5m")]:
         frame = generate_synthetic_ohlcv(100, 120, interval)
         for ts, bar in frame.iterrows():

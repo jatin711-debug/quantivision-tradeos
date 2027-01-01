@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import joblib
 import numpy as np
 import pandas as pd
@@ -10,6 +12,7 @@ import pytest
 from nautilus_engine.data.catalog import generate_synthetic_ohlcv
 from nautilus_engine.features.streaming import HIGH_VOL_RATIO, MarketRegime, StreamingFeatureEngine
 from nautilus_engine.ml.alpha_model import (
+    AlphaModelConfig,
     AlphaModelMetrics,
     PurgedAlphaEnsemble,
     create_triple_barrier_labels,
@@ -19,6 +22,7 @@ from nautilus_engine.ml.cross_sectional_ranker import (
     PurgedCrossSectionalRanker,
     compute_symbol_panel_features,
 )
+from nautilus_engine.strategies.ml_alpha_strategy import MLAlphaStrategy, MLAlphaStrategyConfig
 from nautilus_engine.trading.allocation import CLOSE_WINDOW
 
 
@@ -127,3 +131,20 @@ def test_models_from_another_feature_schema_are_refused(tmp_path):
     joblib.dump(payload, path)
     with pytest.raises(ValueError, match="Retrain the model"):
         PurgedAlphaEnsemble.load(path)
+
+
+@pytest.mark.parametrize("move, trades", [(0.25, False), (0.35, True), (-0.35, True)])
+def test_model_trades_only_when_the_forecast_is_worth_twice_the_cost(move, trades):
+    """Round trip of 12 bps on a 1% ATR costs 0.12 ATR. The bar is 2 x 0.12 + 0.05 = 0.29 ATR."""
+    model = SimpleNamespace(
+        is_fitted=True, config=AlphaModelConfig(), predict_snapshot=lambda snap: (0.5 + move / 2, move),
+    )
+    strategy = MLAlphaStrategy(
+        MLAlphaStrategyConfig(
+            instrument_id="BTCUSDT.BINANCE", bar_type="BTCUSDT.BINANCE-1-DAY-LAST-EXTERNAL",
+            estimated_round_trip_cost_bps=12.0,
+        ),
+        model=model,
+    )
+    snap = SimpleNamespace(close=100.0, atr_14=1.0, regime=MarketRegime.RANGING, ema_9=1.0, ema_50=1.0)
+    assert (strategy.evaluate_signal(snap).direction != 0) == trades

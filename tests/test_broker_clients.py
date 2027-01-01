@@ -9,7 +9,7 @@ import pytest
 import requests
 
 from nautilus_engine.live import broker as broker_module
-from nautilus_engine.live.alpaca_executor import AlpacaBrokerClient
+from nautilus_engine.live.alpaca_executor import AlpacaBrokerClient, AlpacaMultiAssetClient
 from nautilus_engine.live.binance_executor import BinanceTestnetClient
 from nautilus_engine.live.broker import BrokerError, BrokerUnreachable, OrderIntent
 
@@ -253,3 +253,53 @@ def test_unconfigured_clients_make_no_requests(exchange):
         assert client.get_account()["connected"] is False
         assert client.emergency_flatten_all()["configured"] is False
     assert not exchange.log
+
+
+# ----------------------------------------------------------------------
+# Alpaca: coins next to ETFs
+# ----------------------------------------------------------------------
+
+COIN_ASSET = {"symbol": "BTC/USD", "tradable": True, "min_order_size": "0.0001",
+              "min_trade_increment": "0.00001", "price_increment": "1"}
+
+
+@pytest.mark.parametrize("reported", ["BTCUSD", "BTC/USD"])
+def test_coins_are_traded_by_the_multi_asset_client_only(exchange, alpaca, reported):
+    exchange.on("GET", "/v2/positions", [
+        alpaca_position("SPY", 2), alpaca_position(reported, 1, "crypto"),
+    ])
+    multi = AlpacaMultiAssetClient(api_key="key", api_secret="secret", paper=True)
+    assert alpaca.holdings()[reported].tradable is False
+    assert multi.holdings()["BTC/USD"].tradable and multi.holdings()["SPY"].tradable
+
+
+def test_coin_orders_use_coin_rules(exchange, alpaca):
+    exchange.on("GET", "/v2/assets/BTC%2FUSD", COIN_ASSET)
+    exchange.on("POST", "/v2/orders", {"id": "1"})
+    found = alpaca.symbol_rules(["BTC/USD", "SPY"])
+    assert found["BTC/USD"].qty_step == Decimal("0.00001") and found["SPY"].qty_step == 1
+
+    for symbol in ("BTC/USD", "SPY"):
+        alpaca.place(OrderIntent(symbol, "buy", Decimal("1"), "market", None, 100.0))
+    assert [order["time_in_force"] for order in exchange.sent("POST", "/v2/orders")] == ["gtc", "day"]
+
+    exchange.on("GET", "/v2/assets/BTC%2FUSD", {**COIN_ASSET, "tradable": False})
+    with pytest.raises(BrokerError, match="cannot be traded"):
+        alpaca.symbol_rules(["BTC/USD"])
+
+
+def test_quotes_come_from_the_right_market(exchange, alpaca):
+    both = {"bp": 99.0, "ap": 101.0}
+    exchange.on("GET", "/v2/stocks/quotes/latest", {"quotes": {"SPY": both}})
+    exchange.on("GET", "/v1beta3/crypto/us/latest/quotes", {"quotes": {"BTC/USD": both}})
+    assert set(alpaca.quotes(["BTC/USD", "SPY"])) == {"BTC/USD", "SPY"}
+    assert exchange.sent("GET", "/v2/stocks/quotes/latest")[0]["symbols"] == "SPY"
+
+
+@pytest.mark.parametrize("reported", ["BTCUSD", "BTC/USD"])
+def test_open_coin_orders_are_cancelled(exchange, alpaca, reported):
+    open_orders = [{"id": "7", "symbol": reported, "asset_class": "crypto"}]
+    exchange.on("GET", "/v2/orders", lambda query: list(open_orders))
+    exchange.on("DELETE", "/v2/orders/7", lambda query: open_orders.clear())
+    alpaca.cancel_open_orders({"BTC/USD"})
+    assert exchange.sent("DELETE", "/v2/orders/7")

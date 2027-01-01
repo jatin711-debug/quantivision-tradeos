@@ -33,7 +33,8 @@ class MLAlphaStrategyConfig(InstitutionalStrategyConfig, frozen=True):
     """Configuration for the MLAlphaStrategy."""
 
     model_path: str = ""
-    min_edge_atr: float = 0.05          # Expected move required beyond trading costs, in ATR
+    min_edge_to_cost: float = 2.0       # Expected move must be this many times the round-trip cost
+    min_edge_atr: float = 0.05          # ... plus this margin, in ATR
     require_trend_alignment: bool = True
 
 
@@ -60,7 +61,7 @@ class MLAlphaStrategy(InstitutionalStrategyBase):
     def evaluate_signal(self, snap: FeatureSnapshot) -> SignalDecision:
         prob_up, move = self.model.predict_snapshot(snap)
         cost = self.cfg.estimated_round_trip_cost_bps / BPS * snap.close / effective_atr(snap.atr_14, snap.close)
-        if abs(move) < cost + self.cfg.min_edge_atr:
+        if abs(move) < cost * self.cfg.min_edge_to_cost + self.cfg.min_edge_atr:
             return NO_SIGNAL
 
         direction = 1 if move > 0 else -1

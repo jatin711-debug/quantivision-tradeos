@@ -15,6 +15,7 @@ import pandas as pd
 
 from nautilus_engine.config import AssetClassType
 from nautilus_engine.data.catalog import MarketDataCatalog, is_synthetic
+from nautilus_engine.data.crypto_derivatives import align_derivatives_to_ohlcv
 from nautilus_engine.data.universe import Universe, load_universe
 from nautilus_engine.features.streaming import FeatureSnapshot, StreamingFeatureEngine
 from nautilus_engine.ml.cross_sectional_ranker import (
@@ -81,9 +82,9 @@ def compute_live_target_weights(
     """Target weight per usable symbol, with the diagnostics behind it."""
     snapshots, closes = _latest_features(universe.frames)
     funding = {
-        symbol: lookup[snapshots[symbol].ts_ns]
-        for symbol, lookup in universe.funding.items()
-        if symbol in snapshots and snapshots[symbol].ts_ns in lookup
+        symbol: align_derivatives_to_ohlcv(universe.frames[symbol], history)[snapshots[symbol].ts_ns]
+        for symbol, history in universe.funding.items()
+        if symbol in snapshots
     }
     ml_scores, ml_metrics = _ml_scores(universe.frames, snapshots, closes) if use_ml else ({}, None)
     foundation = _foundation_scores(universe.frames, timeframe, foundation_model, context_note)

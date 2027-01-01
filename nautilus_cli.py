@@ -11,9 +11,11 @@ Examples:
     python nautilus_cli.py backtest --asset equities --symbol NVDA --timeframe 1d --strategy ml_walkforward
     python nautilus_cli.py portfolio --asset equities --symbols AAPL MSFT NVDA AMZN GOOGL META AMD JPM V SPY QQQ --timeframe 1d
     python nautilus_cli.py portfolio --asset crypto --symbols BTCUSDT ETHUSDT SOLUSDT BNBUSDT XRPUSDT AVAXUSDT LINKUSDT ADAUSDT --timeframe 4h --maker
-    python nautilus_cli.py live-binance --symbols BTCUSDT ETHUSDT --timeframe 15m
+    python nautilus_cli.py live-binance --symbols BTCUSDT ETHUSDT --timeframe 1d
     python nautilus_cli.py live-alpaca --execute
     python nautilus_cli.py live-risk
+    python nautilus_cli.py book
+    python nautilus_cli.py live-book --mode timed
 
 Live commands use testnet or paper accounts unless told otherwise. Real-money
 accounts also need TRADING_MODE=live in the environment.
@@ -33,15 +35,14 @@ import pandas as pd
 
 from nautilus_engine.backtest.portfolio_runner import NautilusPortfolioRunner
 from nautilus_engine.backtest.runner import NautilusBacktestRunner, WalkForwardReport
+from nautilus_engine.book import BookDataError, BookMode, backtest_book, load_book_prices
+from nautilus_engine.book.simulator import FIRST_TEST_DAY, UNSEEN_FROM
 from nautilus_engine.config import AssetClassType, BacktestSettings, get_settings
 from nautilus_engine.data.catalog import MarketDataCatalog, data_source, is_synthetic
-from nautilus_engine.data.crypto_derivatives import (
-    align_derivatives_to_ohlcv,
-    fetch_funding_history,
-)
-from nautilus_engine.data.universe import MIN_FUNDING_DAYS, load_universe
+from nautilus_engine.data.universe import funding_for_bars, load_universe
 from nautilus_engine.live.alpaca_executor import AlpacaLiveExecutor
 from nautilus_engine.live.binance_executor import BinanceLiveExecutor, BinanceTestnetClient
+from nautilus_engine.live.book_executor import BookExecutor, book_request
 from nautilus_engine.live.broker import BrokerError
 from nautilus_engine.live.node import build_binance_trading_node
 from nautilus_engine.live.planning import RebalanceAborted
@@ -55,6 +56,7 @@ logging.basicConfig(
 logger = logging.getLogger("nautilus_cli")
 
 MAKER_HELP = "Enter with post-only limit orders (default: only carry_trend does)"
+TRIALS_HELP = "Variants you have tried, this one included. Raises the bar for calling the Sharpe ratio real"
 LIQUIDATE_HELP = "Also close holdings outside --symbols (default: leave them alone)"
 
 
@@ -76,19 +78,13 @@ def load_closed_bars(args: argparse.Namespace, symbol: str) -> pd.DataFrame:
     return df
 
 
-def load_funding(args: argparse.Namespace, symbol: str, df: pd.DataFrame) -> Dict[int, tuple]:
-    if AssetClassType(args.asset) != AssetClassType.CRYPTO:
-        return {}
-    funding = fetch_funding_history(symbol, days=max(MIN_FUNDING_DAYS, args.days))
-    return align_derivatives_to_ohlcv(df, funding)
-
-
 def backtest_settings(args: argparse.Namespace, **overrides: Any) -> BacktestSettings:
     return BacktestSettings(
         initial_capital=args.capital,
         asset_class=AssetClassType(args.asset),
         bar_timeframe=args.timeframe,
         use_futures_fees=not args.spot_fees,
+        trials=args.trials,
         **overrides,
     )
 
@@ -107,6 +103,7 @@ def cmd_backtest(args: argparse.Namespace) -> None:
     asset = AssetClassType(args.asset)
     df = load_closed_bars(args, args.symbol)
     maker = wants_maker(args)
+    funding = funding_for_bars(args.symbol, df) if asset == AssetClassType.CRYPTO else None
     runner = NautilusBacktestRunner(
         backtest_settings(args, allow_shorting=not args.long_only, use_maker_entries=maker)
     )
@@ -114,6 +111,7 @@ def cmd_backtest(args: argparse.Namespace) -> None:
     if args.strategy == "ml_walkforward":
         folds = runner.run_walk_forward_ml(
             symbol=args.symbol, df=df, asset_class=asset, timeframe=args.timeframe, n_folds=args.folds,
+            funding=funding,
         )
         print_walk_forward(folds)
         write_json(args.json_out, asdict(folds))
@@ -124,12 +122,12 @@ def cmd_backtest(args: argparse.Namespace) -> None:
             symbol=args.symbol,
             df=df,
             timeframe=args.timeframe,
-            derivatives_lookup=load_funding(args, args.symbol, df),
+            funding=funding,
             use_maker_entries=maker,
         )
     else:
         report = runner.run_adaptive_regime(
-            symbol=args.symbol, df=df, asset_class=asset, timeframe=args.timeframe,
+            symbol=args.symbol, df=df, asset_class=asset, timeframe=args.timeframe, funding=funding,
         )
     print(report.format_summary())
     write_json(args.json_out, report.summary_dict())
@@ -142,6 +140,7 @@ def print_walk_forward(wf: WalkForwardReport) -> None:
     print(f"Folds:               {wf.n_folds}")
     print(f"OOS Total Return:    {wf.oos_total_return_pct:+.2f}%")
     print(f"OOS Avg Sharpe:      {wf.oos_avg_sharpe:.3f}")
+    print(f"Sharpe above zero?   {wf.oos_sharpe_confidence_pct:.1f}% likely (95% is the usual pass mark)")
     print(f"OOS Avg ML AUC:      {wf.oos_avg_auc:.4f}")
     print(f"OOS Max Drawdown:    {wf.oos_max_drawdown_pct:.2f}%")
     print(f"OOS Total Trades:    {wf.oos_total_trades} (Win Rate: {wf.oos_win_rate_pct:.1f}%)")
@@ -180,7 +179,7 @@ def cmd_portfolio(args: argparse.Namespace) -> None:
         "data_by_symbol": universe.frames,
         "asset_class": asset,
         "timeframe": args.timeframe,
-        "derivatives_by_symbol": universe.funding,
+        "funding": universe.funding,
         "top_k_long": args.top_k,
         "bottom_k_short": args.bottom_k,
         "rebalance_every_bars": args.rebalance_bars,
@@ -207,11 +206,12 @@ def print_walk_forward_portfolio(wf: Dict[str, Any]) -> None:
     print(f"Initial -> Final:    ${wf['initial_capital']:,.2f} -> ${wf['final_equity']:,.2f}")
     print(f"OOS Total Return:    {wf['oos_total_return_pct']:+.2f}%")
     print(f"OOS Avg Sharpe:      {wf['oos_avg_sharpe']:.3f}")
+    print(f"Sharpe above zero?   {wf['oos_sharpe_confidence_pct']:.1f}% likely (95% is the usual pass mark)")
     print(f"OOS Avg Rank IC:     {wf['oos_avg_rank_ic']:+.4f}")
     print(f"OOS Max Drawdown:    {wf['oos_max_drawdown_pct']:.2f}%")
     print(
         f"OOS Trades / Win%:   {wf['oos_total_trades']} / {wf['oos_win_rate_pct']:.1f}% "
-        f"| Fees: ${wf['total_commissions']:.2f}"
+        f"| Fees: ${wf['total_commissions']:.2f} | Funding: ${wf['net_funding']:+.2f}"
     )
     print("-" * 74)
     for f in wf["folds"]:
@@ -238,15 +238,16 @@ def cmd_multi(args: argparse.Namespace) -> None:
     for sym in args.symbols:
         try:
             df = load_closed_bars(args, sym)
+            funding = funding_for_bars(sym, df) if asset == AssetClassType.CRYPTO else None
             if args.strategy == "carry_trend" and asset == AssetClassType.CRYPTO:
                 rep = runner.run_crypto_carry_trend(
                     symbol=sym, df=df, timeframe=args.timeframe,
-                    derivatives_lookup=load_funding(args, sym, df),
-                    use_maker_entries=maker, include_telemetry=False,
+                    funding=funding, use_maker_entries=maker, include_telemetry=False,
                 )
             else:
                 rep = runner.run_adaptive_regime(
-                    symbol=sym, df=df, asset_class=asset, timeframe=args.timeframe, include_telemetry=False,
+                    symbol=sym, df=df, asset_class=asset, timeframe=args.timeframe,
+                    include_telemetry=False, funding=funding,
                 )
             reports.append(rep)
             print(
@@ -268,6 +269,40 @@ def cmd_multi(args: argparse.Namespace) -> None:
             f"{sum(r.profit_factor for r in reports)/n:>7.2f} "
             f"{sum(r.total_trades for r in reports)/n:>7.1f}"
         )
+
+
+def cmd_book(args: argparse.Namespace) -> None:
+    prices = load_book_prices(refresh=args.refresh)
+    start = pd.Timestamp(args.start, tz="UTC") if args.start else FIRST_TEST_DAY
+    periods = {"Whole period": (start, None)}
+    if start < UNSEEN_FROM:
+        periods["Before 2024, used to size the sleeves"] = (start, UNSEEN_FROM - pd.Timedelta(days=1))
+        periods["From 2024, unseen when the rules were fixed"] = (UNSEEN_FROM, None)
+
+    results = {}
+    print("Diversified daily book, net of costs. Sharpe ratios are measured above Treasury bills.")
+    for label, (first, last) in periods.items():
+        runs = backtest_book(prices, first, last, cost_multiplier=args.cost_multiplier, trials=args.trials)
+        results[label] = [run.to_dict() for run in runs]
+        print(f"\n{label}")
+        print(f"{'':<22}{'Return/yr':>10}{'Volatility':>12}{'Max loss':>10}{'Sharpe':>8}{'Beats cash?':>13}{'Costs/yr':>10}")
+        for run in runs:
+            s = run.stats
+            print(
+                f"{run.name:<22}{s.annualized_return_pct:>+9.1f}%{s.volatility_annual_pct:>11.1f}%"
+                f"{s.max_drawdown_pct:>9.1f}%{s.sharpe_ratio:>8.2f}{s.sharpe_confidence_pct:>12.0f}%"
+                f"{run.yearly_cost_pct:>9.2f}%"
+            )
+    print("\nBeats cash? is the chance that the true Sharpe ratio is above zero. 95% is the usual pass mark.")
+    print("The timing earns its keep only where the timed book beats the same assets untimed.")
+    write_json(args.json_out, results)
+
+
+def cmd_live_book(args: argparse.Namespace) -> None:
+    run_rebalance(
+        BookExecutor(BookMode(args.mode)),
+        book_request(dry_run=not args.execute, simulated_equity=args.equity),
+    )
 
 
 def cmd_live_binance(args: argparse.Namespace) -> None:
@@ -343,7 +378,7 @@ def main() -> None:
     p_bt = sub.add_parser("backtest", help="Run a deterministic NautilusTrader backtest")
     p_bt.add_argument("--asset", choices=["crypto", "equities"], default="crypto")
     p_bt.add_argument("--symbol", default="BTCUSDT")
-    p_bt.add_argument("--timeframe", default="15m")
+    p_bt.add_argument("--timeframe", default="1d")
     p_bt.add_argument("--strategy", choices=["adaptive", "carry_trend", "ml_walkforward"], default="adaptive")
     p_bt.add_argument("--capital", type=float, default=100_000.0)
     p_bt.add_argument("--bars", type=int, default=2000)
@@ -351,6 +386,7 @@ def main() -> None:
     p_bt.add_argument("--folds", type=int, default=3)
     p_bt.add_argument("--maker", action=argparse.BooleanOptionalAction, default=None, help=MAKER_HELP)
     p_bt.add_argument("--spot-fees", action="store_true")
+    p_bt.add_argument("--trials", type=int, default=1, help=TRIALS_HELP)
     p_bt.add_argument("--long-only", action="store_true")
     p_bt.add_argument("--refresh", action="store_true")
     p_bt.add_argument("--allow-synthetic", action="store_true")
@@ -373,6 +409,7 @@ def main() -> None:
     p_port.add_argument("--folds", type=int, default=3)
     p_port.add_argument("--maker", action="store_true")
     p_port.add_argument("--spot-fees", action="store_true")
+    p_port.add_argument("--trials", type=int, default=1, help=TRIALS_HELP)
     p_port.add_argument("--long-only", action="store_true")
     p_port.add_argument("--no-funding", action="store_true")
     p_port.add_argument("--refresh", action="store_true")
@@ -384,19 +421,20 @@ def main() -> None:
     p_multi.add_argument("--asset", choices=["crypto", "equities"], default="crypto")
     p_multi.add_argument("--symbols", nargs="+", default=["BTCUSDT", "ETHUSDT", "SOLUSDT"])
     p_multi.add_argument("--strategy", choices=["adaptive", "carry_trend"], default="adaptive")
-    p_multi.add_argument("--timeframe", default="15m")
+    p_multi.add_argument("--timeframe", default="1d")
     p_multi.add_argument("--capital", type=float, default=100_000.0)
     p_multi.add_argument("--bars", type=int, default=2000)
     p_multi.add_argument("--days", type=int, default=730)
     p_multi.add_argument("--maker", action=argparse.BooleanOptionalAction, default=None, help=MAKER_HELP)
     p_multi.add_argument("--spot-fees", action="store_true")
+    p_multi.add_argument("--trials", type=int, default=1, help=TRIALS_HELP)
     p_multi.add_argument("--refresh", action="store_true")
     p_multi.add_argument("--allow-synthetic", action="store_true")
     p_multi.set_defaults(func=cmd_multi)
 
     p_live = sub.add_parser("live-binance", help="Launch native NautilusTrader Binance TradingNode")
     p_live.add_argument("--symbols", nargs="+", default=["BTCUSDT"])
-    p_live.add_argument("--timeframe", default="15m")
+    p_live.add_argument("--timeframe", default="1d")
     p_live.add_argument("--mainnet", action="store_true", help="Connect to Binance mainnet (default: testnet)")
     p_live.add_argument("--spot", action="store_true", help="Use Binance Spot (default: USDT-M Futures)")
     p_live.set_defaults(func=cmd_live_binance)
@@ -427,6 +465,21 @@ def main() -> None:
     p_bport.add_argument("--allow-synthetic", action="store_true", help="Dry runs only")
     p_bport.set_defaults(func=cmd_live_binance_portfolio)
 
+    p_book = sub.add_parser("book", help="Backtest the diversified daily book against the same assets untimed")
+    p_book.add_argument("--start", default="", help="First day, YYYY-MM-DD (default: 2018-08-01)")
+    p_book.add_argument("--cost-multiplier", type=float, default=1.0, help="2 doubles every trading cost")
+    p_book.add_argument("--trials", type=int, default=1, help=TRIALS_HELP)
+    p_book.add_argument("--refresh", action="store_true")
+    p_book.add_argument("--json-out", default="")
+    p_book.set_defaults(func=cmd_book)
+
+    p_lbook = sub.add_parser("live-book", help="Reconcile the diversified book on Alpaca Paper/Live (default: dry-run)")
+    p_lbook.add_argument("--mode", choices=[mode.value for mode in BookMode], required=True,
+                         help="timed: trade the rules. passive: hold the same assets all the time")
+    p_lbook.add_argument("--equity", type=float, default=100_000.0, help="Account size assumed by dry runs")
+    p_lbook.add_argument("--execute", action="store_true", help="Submit paper/broker orders (default: dry-run preview)")
+    p_lbook.set_defaults(func=cmd_live_book)
+
     p_risk = sub.add_parser("live-risk", help="Show or reset the drawdown baselines of live accounts")
     p_risk.add_argument("--reset", metavar="ACCOUNT", help="Resume an account halted by drawdown, e.g. alpaca:paper")
     p_risk.set_defaults(func=cmd_live_risk)
@@ -434,7 +487,7 @@ def main() -> None:
     args = parser.parse_args()
     try:
         args.func(args)
-    except (RebalanceAborted, BrokerError, PermissionError, ValueError) as exc:
+    except (RebalanceAborted, BookDataError, BrokerError, PermissionError, ValueError) as exc:
         sys.exit(f"error: {exc}")
 
 
