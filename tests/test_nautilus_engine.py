@@ -19,19 +19,18 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from fastapi.testclient import TestClient
 
+from helpers import local_client
 from nautilus_engine.backtest.runner import NautilusBacktestRunner
 from nautilus_engine.config import AssetClassType, BacktestSettings, RiskGuardrailConfig
 from nautilus_engine.data.catalog import (
     MarketDataCatalog,
     generate_synthetic_ohlcv,
     ohlcv_to_nautilus_bars,
-    ohlcv_to_quote_ticks,
 )
 from nautilus_engine.features.streaming import FeatureSnapshot, StreamingFeatureEngine
 from nautilus_engine.instruments import make_instrument
-from nautilus_engine.live.node import PaperExecutionLedger
+from nautilus_engine.live.paper import PaperExecutionLedger
 from nautilus_engine.ml.alpha_model import (
     AlphaModelConfig,
     PurgedAlphaEnsemble,
@@ -222,7 +221,7 @@ def test_unified_dashboard_server_endpoints():
     os.environ["DISABLE_LIVE_FEEDS"] = "true"
     from dashboard.nautilus_server import app
 
-    with TestClient(app) as client:
+    with local_client(app) as client:
         r_status = client.get("/api/status")
         assert r_status.status_code == 200
         body = r_status.json()
@@ -327,7 +326,7 @@ def test_multi_asset_cross_sectional_portfolio_and_api():
     os.environ["DISABLE_LIVE_FEEDS"] = "true"
     from dashboard.nautilus_server import app
 
-    with TestClient(app) as client:
+    with local_client(app) as client:
         r_port = client.post(
             "/api/backtest/portfolio",
             json={
@@ -399,41 +398,37 @@ def test_live_alpaca_and_binance_executors_dry_run_and_api():
     """Alpaca & Binance live executors must generate risk-capped dry-run order plans and serve API endpoints."""
     from nautilus_engine.live.alpaca_executor import AlpacaLiveExecutor
     from nautilus_engine.live.binance_executor import BinanceLiveExecutor
+    from nautilus_engine.live.reconcile import RebalanceRequest
 
     alp = AlpacaLiveExecutor().reconcile_portfolio(
-        symbols=["AAPL", "MSFT", "NVDA", "AMZN"],
-        timeframe="1d",
-        top_k_long=2,
-        use_ml=False,
-        dry_run=True,
-        refresh_data=False,
-        allow_synthetic_fallback=True,
+        RebalanceRequest(
+            symbols=("AAPL", "MSFT", "NVDA", "AMZN"), top_k_long=2, use_ml=False,
+            refresh_data=False, allow_synthetic=True,
+        )
     )
     assert alp["ok"] is True
     assert alp["broker"] == "alpaca"
     assert alp["mode"] == "dry_run"
     assert sum(abs(w) for w in alp["target_weights"].values()) <= 1.01
+    assert alp["diagnostics"]["synthetic_symbols"] == ["AAPL", "AMZN", "MSFT", "NVDA"]
 
     bnb = BinanceLiveExecutor().reconcile_portfolio(
-        symbols=["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT"],
-        timeframe="1d",
-        top_k_long=2,
-        use_ml=False,
-        post_only_maker=True,
-        dry_run=True,
-        refresh_data=False,
-        allow_synthetic_fallback=True,
+        RebalanceRequest(
+            symbols=("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT"), top_k_long=2, bottom_k_short=2,
+            allow_shorting=True, refresh_data=False, allow_synthetic=True,
+        )
     )
     assert bnb["ok"] is True
     assert bnb["broker"] == "binance"
     assert bnb["mode"] == "dry_run"
+    assert bnb["diagnostics"]["ml_metrics"]["train_rows"] > 0
     for order in bnb["orders"]:
-        assert order["order_type"] == "LIMIT_POST_ONLY"
+        assert order["order_type"] == "limit" and order["status"] == "DRY_RUN"
 
     os.environ["DISABLE_LIVE_FEEDS"] = "true"
     from dashboard.nautilus_server import app
 
-    with TestClient(app) as client:
+    with local_client(app) as client:
         r_brokers = client.get("/api/live/brokers")
         assert r_brokers.status_code == 200
         assert "alpaca" in r_brokers.json() and "binance" in r_brokers.json()
@@ -548,7 +543,7 @@ def test_configurable_candles_api_and_alpaca_crypto_short_guard():
     os.environ["DISABLE_LIVE_FEEDS"] = "true"
     from dashboard.nautilus_server import app
 
-    with TestClient(app) as client:
+    with local_client(app) as client:
         r_candles = client.get(
             "/api/candles/crypto/BTCUSDT",
             params={"timeframe": "15m", "days": 7, "allow_synthetic": "true"},
@@ -574,6 +569,7 @@ def test_configurable_candles_api_and_alpaca_crypto_short_guard():
                 "symbol": "BTCUSDT",
                 "side": "SHORT",
                 "execution_mode": "alpaca_paper",
+                "notional_usd": 500,
             },
         )
         assert r_bad_short.status_code == 400
@@ -606,7 +602,7 @@ def test_foundation_models_quantiles_text_steering_and_api():
     os.environ["DISABLE_LIVE_FEEDS"] = "true"
     from dashboard.nautilus_server import app
 
-    with TestClient(app) as client:
+    with local_client(app) as client:
         r_stat = client.get("/api/forecast/status")
         assert r_stat.status_code == 200
         st = r_stat.json()

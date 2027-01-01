@@ -65,7 +65,7 @@ class CryptoCarryTrendStrategy(InstitutionalStrategyBase):
         funding_ann, funding_z, prem_bps = self.derivatives_lookup.get(snap.ts_ns, (0.0, 0.0, 0.0))
         ofi = self.ofi_tracker.last_state
 
-        # Avoid stepping in front of toxic adverse flow cascades
+        # Avoid stepping in front of toxic adverse flow (needs use_order_flow and real quotes)
         if ofi is not None and ofi.is_toxic:
             return SignalDecision(direction=0, confidence=0.0, stop_atr_mult=self.cfg.stop_atr_mult, tp_atr_mult=self.cfg.tp_atr_mult)
 

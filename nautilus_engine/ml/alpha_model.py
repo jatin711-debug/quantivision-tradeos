@@ -19,7 +19,6 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-import joblib
 import numpy as np
 import pandas as pd
 from lightgbm import LGBMClassifier
@@ -27,6 +26,7 @@ from sklearn.metrics import accuracy_score, brier_score_loss, roc_auc_score
 from xgboost import XGBClassifier
 
 from nautilus_engine.features.streaming import FeatureSnapshot, StreamingFeatureEngine
+from nautilus_engine.ml.persistence import load_model, save_model
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +55,12 @@ class AlphaModelConfig:
 
 @dataclass
 class AlphaModelMetrics:
-    """Strictly out-of-sample validation metrics."""
+    """
+    Metrics on the validation tail held out of training.
+
+    That tail sits inside the data given to `fit`. For performance on a later,
+    truly unseen period use `PurgedAlphaEnsemble.score`.
+    """
 
     train_samples: int = 0
     val_samples: int = 0
@@ -64,10 +69,55 @@ class AlphaModelMetrics:
     val_accuracy: float = 0.5
     val_brier: float = 0.25
     val_positive_rate: float = 0.5
+    avg_win_atr: float = 2.0            # Mean result of winning training labels, in ATR
+    avg_loss_atr: float = 1.2           # Mean result of losing training labels, in ATR
+    base_rate: float = 0.375            # Share of winning training labels
     top_features: Dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> Dict:
         return asdict(self)
+
+
+def triple_barrier_outcomes(
+    df: pd.DataFrame,
+    atr_series: pd.Series,
+    horizon_bars: int = 12,
+    tp_atr_mult: float = 2.0,
+    sl_atr_mult: float = 1.2,
+) -> pd.Series:
+    """
+    Result, in ATR multiples, of buying each close and exiting at the first of:
+
+    - the upper barrier, for +tp_atr_mult
+    - the lower barrier, for -sl_atr_mult (assumed first if one bar spans both)
+    - the close `horizon_bars` later, for whatever the move was worth
+
+    NaN for the final `horizon_bars` rows, whose future is not known yet.
+    """
+    highs = df["high"].to_numpy(dtype=float)
+    lows = df["low"].to_numpy(dtype=float)
+    closes = df["close"].to_numpy(dtype=float)
+    atrs = atr_series.to_numpy(dtype=float)
+    n = len(df)
+
+    outcomes = np.full(n, np.nan, dtype=float)
+    for i in range(n - horizon_bars):
+        entry = closes[i]
+        atr = max(atrs[i], entry * 0.001)
+        upper = entry + tp_atr_mult * atr
+        lower = entry - sl_atr_mult * atr
+
+        outcome = (closes[i + horizon_bars] - entry) / atr
+        for j in range(i + 1, i + horizon_bars + 1):
+            if lows[j] <= lower:
+                outcome = -sl_atr_mult
+                break
+            if highs[j] >= upper:
+                outcome = tp_atr_mult
+                break
+        outcomes[i] = outcome
+
+    return pd.Series(outcomes, index=df.index, name="outcome_atr")
 
 
 def create_triple_barrier_labels(
@@ -77,48 +127,9 @@ def create_triple_barrier_labels(
     tp_atr_mult: float = 2.0,
     sl_atr_mult: float = 1.2,
 ) -> pd.Series:
-    """
-    Triple-barrier binary label:
-      1 if upper barrier (close + tp_atr_mult * ATR) is touched BEFORE
-        lower barrier (close - sl_atr_mult * ATR) within horizon_bars
-        (or if vertical timeout return > 0);
-      0 otherwise.
-
-    Returns NaN for the final `horizon_bars` rows so future bars are never leaked.
-    """
-    highs = df["high"].to_numpy(dtype=float)
-    lows = df["low"].to_numpy(dtype=float)
-    closes = df["close"].to_numpy(dtype=float)
-    atrs = atr_series.to_numpy(dtype=float)
-    n = len(df)
-
-    labels = np.full(n, np.nan, dtype=float)
-    for i in range(n - horizon_bars):
-        entry = closes[i]
-        atr = max(atrs[i], entry * 0.001)
-        upper = entry + tp_atr_mult * atr
-        lower = entry - sl_atr_mult * atr
-
-        hit = None
-        for j in range(i + 1, i + horizon_bars + 1):
-            hit_up = highs[j] >= upper
-            hit_dn = lows[j] <= lower
-            if hit_up and not hit_dn:
-                hit = 1.0
-                break
-            if hit_dn and not hit_up:
-                hit = 0.0
-                break
-            if hit_up and hit_dn:
-                # Conservative tie-breaker: assume stop hit first
-                hit = 0.0
-                break
-
-        if hit is None:
-            hit = 1.0 if closes[i + horizon_bars] > entry else 0.0
-        labels[i] = hit
-
-    return pd.Series(labels, index=df.index, name="target")
+    """1 where the triple-barrier outcome is a gain, 0 where it is not, NaN where unknown."""
+    outcomes = triple_barrier_outcomes(df, atr_series, horizon_bars, tp_atr_mult, sl_atr_mult)
+    return (outcomes > 0).astype(float).where(outcomes.notna()).rename("target")
 
 
 class PurgedAlphaEnsemble:
@@ -136,7 +147,7 @@ class PurgedAlphaEnsemble:
         self.is_fitted: bool = False
 
     def build_dataset(self, df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.Series]:
-        """Generate causal features + triple-barrier labels with zero look-ahead."""
+        """Generate causal features and the triple-barrier outcome, in ATR, of each bar."""
         engine = StreamingFeatureEngine(warmup_bars=55)
         rows: List[List[float]] = []
         atrs: List[float] = []
@@ -161,7 +172,7 @@ class PurgedAlphaEnsemble:
         atr_s = pd.Series(atrs, index=valid_idx)
         aligned_df = df.loc[valid_idx]
 
-        y = create_triple_barrier_labels(
+        outcomes = triple_barrier_outcomes(
             aligned_df,
             atr_s,
             horizon_bars=self.config.horizon_bars,
@@ -170,14 +181,15 @@ class PurgedAlphaEnsemble:
         )
 
         # Drop rows without valid labels or with infinite feature values
-        mask = y.notna() & np.isfinite(X.to_numpy()).all(axis=1)
-        return X.loc[mask], y.loc[mask].astype(int)
+        mask = outcomes.notna() & np.isfinite(X.to_numpy()).all(axis=1)
+        return X.loc[mask], outcomes.loc[mask]
 
     def fit(self, df: pd.DataFrame) -> AlphaModelMetrics:
         """
         Train LightGBM + XGBoost using a purged & embargoed chronological split.
         """
-        X, y = self.build_dataset(df)
+        X, outcomes = self.build_dataset(df)
+        y = (outcomes > 0).astype(int)
         n = len(X)
         purge_gap = max(self.config.horizon_bars, self.config.embargo_bars)
 
@@ -230,11 +242,10 @@ class PurgedAlphaEnsemble:
         self.xgb_model.fit(X_train, y_train)
         self.is_fitted = True
 
-        # Strictly out-of-sample validation
         val_probs = self.predict_proba_matrix(X_val.to_numpy(dtype=float))
         val_preds = (val_probs >= 0.5).astype(int)
 
-        auc = float(roc_auc_score(y_val, val_probs)) if len(np.unique(y_val)) > 1 else 0.5
+        auc = _auc(y_val, val_probs)
         acc = float(accuracy_score(y_val, val_preds))
         brier = float(brier_score_loss(y_val, val_probs))
 
@@ -255,10 +266,11 @@ class PurgedAlphaEnsemble:
             val_accuracy=round(acc, 4),
             val_brier=round(brier, 4),
             val_positive_rate=round(float(y_val.mean()), 4),
+            **_payoff_profile(outcomes.iloc[:train_end], self.config),
             top_features=top_feats,
         )
         logger.info(
-            "PurgedAlphaEnsemble OOS validation: AUC=%.4f Acc=%.4f Brier=%.4f (train=%d, purged=%d, val=%d)",
+            "PurgedAlphaEnsemble validation: AUC=%.4f Acc=%.4f Brier=%.4f (train=%d, purged=%d, val=%d)",
             self.metrics.val_auc,
             self.metrics.val_accuracy,
             self.metrics.val_brier,
@@ -278,10 +290,19 @@ class PurgedAlphaEnsemble:
         w_sum = self.config.lgb_weight + self.config.xgb_weight
         return (self.config.lgb_weight * p_lgb + self.config.xgb_weight * p_xgb) / w_sum
 
+    def score(self, df: pd.DataFrame, start: pd.Timestamp) -> float:
+        """AUC from `start` onwards. Earlier bars only warm up features."""
+        X, outcomes = self.build_dataset(df)
+        unseen = X.index >= start
+        if not unseen.any():
+            return 0.5
+        probs = self.predict_proba_matrix(X.loc[unseen].to_numpy(dtype=float))
+        return round(_auc((outcomes.loc[unseen] > 0).astype(int), probs), 4)
+
     def predict_snapshot(self, snapshot: FeatureSnapshot) -> Tuple[float, float]:
         """
         Real-time single-bar inference inside a NautilusTrader Strategy.
-        Returns (prob_up in [0, 1], directional_edge in [-1, 1]).
+        Returns (P(long wins), expected move in ATR multiples, signed).
         """
         if not self.is_fitted or not snapshot.initialized:
             return 0.5, 0.0
@@ -289,30 +310,46 @@ class PurgedAlphaEnsemble:
         if not np.isfinite(vec).all():
             return 0.5, 0.0
         prob = float(self.predict_proba_matrix(vec)[0])
-        edge = (prob - 0.5) * 2.0
-        return prob, edge
+        return prob, self.expected_move_atr(prob)
+
+    def expected_move_atr(self, prob: float) -> float:
+        """
+        Convert a win probability into an expected move.
+
+        The barriers are asymmetric, so 50% is not the neutral probability. A
+        long that risks 1.2 ATR to make 2.0 breaks even near 38%. Working in
+        expected ATR treats longs and shorts alike whatever the barriers are.
+
+        The raw expectation also contains the average drift of the training
+        data. Requiring the sign and size to hold relative to that average
+        stops an unskilled model from simply inheriting the drift.
+        """
+        move = self._expectation(prob)
+        skill = move - self._expectation(self.metrics.base_rate)
+        if move * skill <= 0:
+            return 0.0
+        return move if abs(move) < abs(skill) else skill
+
+    def _expectation(self, prob: float) -> float:
+        return prob * self.metrics.avg_win_atr - (1.0 - prob) * self.metrics.avg_loss_atr
 
     def save(self, path: str | Path) -> Path:
-        p = Path(path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "config": self.config,
-            "feature_names": self.feature_names,
-            "lgb_model": self.lgb_model,
-            "xgb_model": self.xgb_model,
-            "metrics": self.metrics,
-            "is_fitted": self.is_fitted,
-        }
-        joblib.dump(payload, p)
-        return p
+        return save_model(self, path)
 
     @classmethod
     def load(cls, path: str | Path) -> "PurgedAlphaEnsemble":
-        payload = joblib.load(Path(path))
-        obj = cls(config=payload["config"])
-        obj.feature_names = payload["feature_names"]
-        obj.lgb_model = payload["lgb_model"]
-        obj.xgb_model = payload["xgb_model"]
-        obj.metrics = payload["metrics"]
-        obj.is_fitted = payload["is_fitted"]
-        return obj
+        return load_model(cls, path)
+
+
+def _auc(labels: pd.Series, probs: np.ndarray) -> float:
+    return float(roc_auc_score(labels, probs)) if labels.nunique() > 1 else 0.5
+
+
+def _payoff_profile(outcomes: pd.Series, config: AlphaModelConfig) -> Dict[str, float]:
+    """What winning and losing labels were actually worth, including timeouts."""
+    wins, losses = outcomes[outcomes > 0], outcomes[outcomes <= 0]
+    return {
+        "avg_win_atr": round(float(wins.mean()) if len(wins) else config.tp_atr_mult, 4),
+        "avg_loss_atr": round(-float(losses.mean()) if len(losses) else config.sl_atr_mult, 4),
+        "base_rate": round(len(wins) / len(outcomes), 4),
+    }

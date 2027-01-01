@@ -4,7 +4,7 @@ Unified Market Data Catalog & Free Multi-Asset Ingestion (Crypto + US Equities).
 Supports:
 - Free public Binance REST klines (no API key required, paginated)
 - Free US Equities via Alpaca Market Data REST (IEX / delayed SIP) or Yahoo Finance fallback
-- Local Parquet persistence + DuckDB querying + Nautilus ParquetDataCatalog integration
+- Local Parquet persistence + Nautilus ParquetDataCatalog integration
 - Deterministic Bar & realistic QuoteTick synthesis (enforcing bid-ask spread in backtests)
 - Regime-switching synthetic OHLCV generator for offline CI & stress tests
 """
@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import logging
 import time
+import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -28,8 +29,15 @@ from nautilus_trader.persistence.wranglers import BarDataWrangler, QuoteTickData
 
 from nautilus_engine.config import AssetClassType, get_settings
 from nautilus_engine.instruments import make_bar_type, make_instrument
+from nautilus_engine.timeframes import drop_forming_bar, timeframe_nanos
 
 logger = logging.getLogger(__name__)
+
+# Where a frame came from, kept in `DataFrame.attrs` and surfaced by the API.
+SOURCE_ATTR = "data_source"
+SYNTHETIC_SOURCE = "synthetic"
+
+ALPACA_MAX_PAGES = 100
 
 # Binance public market data endpoints (data-api.binance.vision works globally without geo-blocks)
 BINANCE_KLINES_URLS = [
@@ -66,6 +74,20 @@ ALPACA_TIMEFRAME_MAP = {
     "1h": "1Hour",
     "1d": "1Day",
 }
+
+
+def _label_source(df: pd.DataFrame, source: str) -> pd.DataFrame:
+    df.attrs[SOURCE_ATTR] = source
+    return df
+
+
+def data_source(df: pd.DataFrame) -> str:
+    """Provider that produced these bars: binance, alpaca, yahoo, synthetic or unknown."""
+    return str(df.attrs.get(SOURCE_ATTR, "unknown"))
+
+
+def is_synthetic(df: pd.DataFrame) -> bool:
+    return data_source(df) == SYNTHETIC_SOURCE
 
 
 def _normalize_ohlcv_df(df: pd.DataFrame) -> pd.DataFrame:
@@ -170,7 +192,58 @@ def fetch_binance_klines(
         ]
     ).set_index("timestamp")
 
-    return _normalize_ohlcv_df(df).tail(limit)
+    return _label_source(_normalize_ohlcv_df(df).tail(limit), "binance")
+
+
+def _fetch_alpaca_bars(
+    symbol: str, timeframe: str, start: datetime, end: datetime, timeout: float,
+) -> pd.DataFrame:
+    """
+    Download every page of Alpaca bars. Pages hold at most 10,000 bars, oldest
+    first, so stopping early would silently drop the most recent data.
+    """
+    settings = get_settings()
+    params: Dict[str, Any] = {
+        "timeframe": ALPACA_TIMEFRAME_MAP[timeframe],
+        "start": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "end": end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "feed": settings.alpaca_data_feed,
+        "adjustment": "split",
+        "limit": 10_000,
+    }
+    rows: List[Dict[str, Any]] = []
+    for _ in range(ALPACA_MAX_PAGES):
+        resp = requests.get(
+            f"https://data.alpaca.markets/v2/stocks/{symbol}/bars",
+            headers={
+                "APCA-API-KEY-ID": settings.alpaca_api_key,
+                "APCA-API-SECRET-KEY": settings.alpaca_api_secret,
+            },
+            params=params,
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        page = resp.json()
+        rows.extend(page.get("bars") or [])
+        if not page.get("next_page_token"):
+            break
+        params["page_token"] = page["next_page_token"]
+    else:
+        raise RuntimeError(f"Alpaca returned more than {ALPACA_MAX_PAGES} pages for {symbol} ({timeframe})")
+
+    if not rows:
+        raise RuntimeError(f"Alpaca returned no bars for {symbol} ({timeframe})")
+    frame = pd.DataFrame(
+        {
+            "open": [float(b["o"]) for b in rows],
+            "high": [float(b["h"]) for b in rows],
+            "low": [float(b["l"]) for b in rows],
+            "close": [float(b["c"]) for b in rows],
+            "volume": [float(b["v"]) for b in rows],
+        },
+        index=pd.to_datetime([b["t"] for b in rows], utc=True),
+    )
+    return _label_source(_normalize_ohlcv_df(frame), "alpaca")
 
 
 def fetch_equity_bars(
@@ -194,37 +267,7 @@ def fetch_equity_bars(
     # 1. Try Alpaca Data API (free IEX / delayed SIP) when keys exist
     if settings.alpaca_api_key and settings.alpaca_api_secret and timeframe.lower() in ALPACA_TIMEFRAME_MAP:
         try:
-            url = f"https://data.alpaca.markets/v2/stocks/{sym}/bars"
-            headers = {
-                "APCA-API-KEY-ID": settings.alpaca_api_key,
-                "APCA-API-SECRET-KEY": settings.alpaca_api_secret,
-            }
-            params = {
-                "timeframe": ALPACA_TIMEFRAME_MAP[timeframe.lower()],
-                "start": start_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "end": end_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "feed": settings.alpaca_data_feed,
-                "adjustment": "split",
-                "limit": 10000,
-            }
-            resp = requests.get(url, headers=headers, params=params, timeout=timeout)
-            resp.raise_for_status()
-            bars = resp.json().get("bars") or []
-            if bars:
-                df = pd.DataFrame(
-                    [
-                        {
-                            "timestamp": pd.to_datetime(b["t"], utc=True),
-                            "open": float(b["o"]),
-                            "high": float(b["h"]),
-                            "low": float(b["l"]),
-                            "close": float(b["c"]),
-                            "volume": float(b["v"]),
-                        }
-                        for b in bars
-                    ]
-                ).set_index("timestamp")
-                return _normalize_ohlcv_df(df)
+            return _fetch_alpaca_bars(sym, timeframe.lower(), start_dt, end_dt, timeout)
         except Exception as exc:
             logger.warning("Alpaca REST bars failed for %s (%s), falling back to yfinance", sym, exc)
 
@@ -264,7 +307,7 @@ def fetch_equity_bars(
             .agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"})
             .dropna()
         )
-    return norm
+    return _label_source(norm, "yahoo")
 
 
 def generate_synthetic_ohlcv(
@@ -347,7 +390,7 @@ def generate_synthetic_ohlcv(
         {"open": opens, "high": highs, "low": lows, "close": closes, "volume": volumes},
         index=index,
     )
-    return _normalize_ohlcv_df(df)
+    return _label_source(_normalize_ohlcv_df(df), SYNTHETIC_SOURCE)
 
 
 def ohlcv_to_nautilus_bars(
@@ -355,41 +398,63 @@ def ohlcv_to_nautilus_bars(
     instrument: Instrument,
     timeframe: str = "15m",
 ) -> Tuple[BarType, List[Bar]]:
-    """Convert a normalized OHLCV DataFrame into NautilusTrader Bar objects."""
+    """
+    Convert OHLCV rows into NautilusTrader bars.
+
+    `ts_event` keeps the provider's open time, which features and funding
+    lookups are keyed on. `ts_init`, which orders events in a backtest, is the
+    close: a strategy must not see a bar before it has finished.
+    """
     clean = _normalize_ohlcv_df(df)
     bar_type = make_bar_type(instrument.id, timeframe=timeframe)
     wrangler = BarDataWrangler(bar_type=bar_type, instrument=instrument)
-    bars = wrangler.process(clean)
+    bars = wrangler.process(clean, ts_init_delta=timeframe_nanos(timeframe))
     return bar_type, bars
 
 
 def ohlcv_to_quote_ticks(
     df: pd.DataFrame,
     instrument: Instrument,
+    timeframe: str = "15m",
     half_spread_bps: float = 1.5,
+    open_delay_ns: int = 100_000_000,
 ) -> List[QuoteTick]:
     """
-    Synthesize realistic bid/ask QuoteTicks from OHLCV bars so simulated fills
-    always pay realistic half-spread rather than free mid/close execution.
+    Synthesize a two-sided quote around each bar's open and close.
+
+    The open quote is what a market order sent on the previous close trades
+    against, half a spread away from the open. It arrives `open_delay_ns` after
+    the open, which must exceed the venue latency so the order is already there.
+    The close quote lands just before the bar so strategies price passive orders
+    off a current touch. Sizes are nominal and carry no order-flow information.
     """
     clean = _normalize_ohlcv_df(df)
-    spread_mult = half_spread_bps / 10_000.0
-    quotes_df = pd.DataFrame(
-        {
-            "bid_price": clean["close"] * (1.0 - spread_mult),
-            "ask_price": clean["close"] * (1.0 + spread_mult),
-            "bid_size": (clean["volume"] * 0.1).clip(lower=1.0),
-            "ask_size": (clean["volume"] * 0.1).clip(lower=1.0),
-        },
-        index=clean.index,
-    )
-    wrangler = QuoteTickDataWrangler(instrument=instrument)
-    return wrangler.process(quotes_df)
+    opens = clean.index.as_unit("ns")
+    close_offset = pd.Timedelta(timeframe_nanos(timeframe) - 1, unit="ns")
+    size = (clean["volume"] * 0.1).clip(lower=1.0).to_numpy()
+
+    def quotes_around(price: pd.Series, when: pd.DatetimeIndex) -> pd.DataFrame:
+        spread = price.to_numpy() * half_spread_bps / 10_000.0
+        return pd.DataFrame(
+            {
+                "bid_price": price.to_numpy() - spread,
+                "ask_price": price.to_numpy() + spread,
+                "bid_size": size,
+                "ask_size": size,
+            },
+            index=when,
+        )
+
+    quotes = pd.concat([
+        quotes_around(clean["open"], opens + pd.Timedelta(open_delay_ns, unit="ns")),
+        quotes_around(clean["close"], opens + close_offset),
+    ]).sort_index()
+    return QuoteTickDataWrangler(instrument=instrument).process(quotes)
 
 
 class MarketDataCatalog:
     """
-    Unified Parquet + DuckDB market data store backed by Nautilus ParquetDataCatalog.
+    Parquet market data store backed by Nautilus ParquetDataCatalog.
     Handles caching, live/historical downloads, and fast multi-symbol loading.
     """
 
@@ -426,12 +491,31 @@ class MarketDataCatalog:
         days: int = 365,
         refresh: bool = False,
         allow_synthetic_fallback: bool = False,
+        closed_only: bool = False,
     ) -> pd.DataFrame:
         """
         Load OHLCV bars from local Parquet cache or download free real market data.
         Validates both cache freshness (TTL by timeframe) and date/bar coverage so
         changing timeframes or lookback days never serves stale or truncated dates.
+
+        `data_source()` on the result names the provider. Set `closed_only` for
+        signals and research: it drops the bar that is still forming.
         """
+        df = self._load_ohlcv(
+            asset_class, symbol, timeframe, limit, days, refresh, allow_synthetic_fallback
+        )
+        return drop_forming_bar(df, asset_class, timeframe) if closed_only else df
+
+    def _load_ohlcv(
+        self,
+        asset_class: AssetClassType,
+        symbol: str,
+        timeframe: str,
+        limit: int,
+        days: int,
+        refresh: bool,
+        allow_synthetic_fallback: bool,
+    ) -> pd.DataFrame:
         tf_lower = timeframe.lower()
         ttl_by_tf = {
             "1m": 90,
@@ -479,7 +563,11 @@ class MarketDataCatalog:
             if allow_synthetic_fallback:
                 logger.warning("Live download failed (%s); generating synthetic data for %s", exc, symbol)
                 start_px = 50_000.0 if "BTC" in symbol.upper() else 200.0
-                return generate_synthetic_ohlcv(n_bars=limit, start_price=start_px, timeframe=timeframe)
+                # A per-symbol seed keeps a synthetic basket from being N copies of one series.
+                seed = zlib.crc32(symbol.upper().encode())
+                return generate_synthetic_ohlcv(
+                    n_bars=limit, start_price=start_px, timeframe=timeframe, seed=seed
+                )
             raise
 
     def write_to_nautilus_catalog(

@@ -1,22 +1,15 @@
 """
-GPU-Accelerated Time-Series Foundation Models Layer (Amazon Chronos-3 + Google TimesFM).
+Probabilistic price forecasts from pretrained time-series models.
 
-Designed specifically to run reliably on consumer GPUs — including 4 GB VRAM NVIDIA cards —
-without CUDA Out-Of-Memory (OOM) crashes, while staying zero-bloat on non-GPU environments:
+Runs Amazon Chronos-3 and Google TimesFM 3.0 on whatever hardware is present and
+falls back to a causal statistical cone when they are not installed, so callers
+always get a result. The fallback is marked with `is_fallback=True`.
 
-- Auto-detects CUDA / MPS / CPU and total VRAM:
-  * <= 5 GB VRAM (e.g. 4 GB NVIDIA): defaults to `amazon/chronos-3-small` (156M, ~320 MB fp16)
-    and `google/timesfm-2.5-200m-pytorch` (Apache-2.0, ~600 MB, max_context=512), enabling
-    sequential GPU offloading (`empty_cache()`) when running ensemble mode.
-  * 5-10 GB VRAM: upgrades default to `amazon/chronos-3-base` (473M, ~950 MB fp16).
-  * > 10 GB VRAM: unlocks `amazon/chronos-3-large` (1.5B, ~3 GB fp16).
-- License hygiene:
-  * Amazon Chronos-3 (Tiny/Mini/Small/Base/Large): Apache-2.0 (commercial/live OK).
-  * Google TimesFM 2.5 (200M PyTorch): Apache-2.0 (commercial/live OK — default).
-  * Google TimesFM 3.0 (330M PyTorch): non-commercial research license — opt-in only.
-- Provides a transparent, strictly causal Statistical Quantile Fallback whenever PyTorch /
-  chronos-forecasting / timesfm are not installed yet so the dashboard & APIs always work
-  end-to-end (explicitly flagged via `is_fallback=True`).
+- `detect_hardware_profile` picks the checkpoint size and context length from the
+  available GPU memory. Below 3.5 GB the two models take turns on the GPU.
+- Chronos-3 is Apache-2.0. TimesFM 3.0 is licensed for non-commercial use only.
+  Every result names the licences of the models that produced it in `license`, and
+  `commercial_use` is False as soon as one of them forbids commercial use.
 """
 
 from __future__ import annotations
@@ -26,22 +19,15 @@ import importlib.util
 import logging
 import math
 import time
-from dataclasses import asdict, dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from dataclasses import asdict, dataclass, replace
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
 
-logger = logging.getLogger(__name__)
+from nautilus_engine.timeframes import timeframe_seconds
 
-TF_SECONDS: Dict[str, int] = {
-    "1m": 60,
-    "5m": 300,
-    "15m": 900,
-    "1h": 3600,
-    "4h": 14400,
-    "1d": 86400,
-}
+logger = logging.getLogger(__name__)
 
 CHRONOS3_MODELS: Dict[str, Dict[str, Any]] = {
     "tiny": {"hf_id": "amazon/chronos-3-tiny", "params_m": 25, "vram_gb_fp16": 0.15, "license": "Apache-2.0"},
@@ -52,8 +38,42 @@ CHRONOS3_MODELS: Dict[str, Dict[str, Any]] = {
 }
 
 TIMESFM_MODELS: Dict[str, Dict[str, Any]] = {
-    "3.0": {"hf_id": "google/timesfm-3.0-pytorch", "params_m": 330, "vram_gb_fp16": 1.35, "license": "Non-Commercial Research"},
+    "3.0": {"hf_id": "google/timesfm-3.0-pytorch", "params_m": 330, "vram_gb_fp16": 1.35, "license": "TimesFM Non-Commercial v1.0"},
 }
+
+COMMERCIAL_LICENSES = frozenset({"Apache-2.0", "Built-in"})
+QUANTILES = (0.1, 0.25, 0.5, 0.75, 0.9)
+GPU_INSTALL_HINT = "run pip install -r requirements-gpu.txt"
+
+Bands = Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+
+
+@dataclass(frozen=True)
+class ModelForecast:
+    """Price quantiles from one model, or the average of several."""
+
+    bands: Bands                        # q10, q25, q50, q75, q90 per future bar
+    model: str
+    licenses: Tuple[str, ...]
+    horizon_max: Optional[float] = None  # Chronos-3 forecasts the extremes directly
+    horizon_min: Optional[float] = None
+
+    @property
+    def commercial_use(self) -> bool:
+        return COMMERCIAL_LICENSES.issuperset(self.licenses)
+
+
+def _average(parts: Sequence[ModelForecast]) -> ModelForecast:
+    first = parts[0]
+    if len(parts) == 1:
+        return first
+    return ModelForecast(
+        bands=tuple(np.mean([part.bands for part in parts], axis=0)),
+        model=" + ".join(part.model for part in parts),
+        licenses=tuple(dict.fromkeys(name for part in parts for name in part.licenses)),
+        horizon_max=next((p.horizon_max for p in parts if p.horizon_max is not None), None),
+        horizon_min=next((p.horizon_min for p in parts if p.horizon_min is not None), None),
+    )
 
 
 @dataclass
@@ -61,12 +81,12 @@ class HardwareProfile:
     device: str                         # "cuda" | "mps" | "cpu"
     gpu_name: str
     vram_gb: float
-    low_vram_mode: bool                 # True when CUDA VRAM <= 6.0 GB (sequential unload)
+    low_vram_mode: bool                 # True when the two models must take turns in memory
     torch_installed: bool
     chronos_installed: bool
     timesfm_installed: bool
     recommended_chronos_size: str       # "tiny" | "mini" | "small" | "base" | "large"
-    recommended_timesfm_version: str    # "2.5" (Apache-2.0 default)
+    recommended_timesfm_version: str    # "3.0"
     recommended_max_context: int
 
     def to_dict(self) -> Dict[str, Any]:
@@ -83,6 +103,7 @@ class FoundationForecastResult:
     model_requested: str                # "chronos3" | "timesfm" | "ensemble"
     model_used: str                     # Actual checkpoint or fallback name
     license: str
+    commercial_use: bool                # False when any contributing model forbids it
     backend_device: str
     is_fallback: bool
     fallback_reason: str
@@ -187,31 +208,21 @@ def _enforce_non_crossing(
     q50: np.ndarray,
     q75: np.ndarray,
     q90: np.ndarray,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Guarantee strictly non-crossing quantiles q10 <= q25 <= q50 <= q75 <= q90."""
-    stacked = np.vstack([q10, q25, q50, q75, q90])
-    stacked = np.sort(stacked, axis=0)
-    stacked = np.maximum(stacked, 1e-8)
-    return stacked[0], stacked[1], stacked[2], stacked[3], stacked[4]
+) -> Bands:
+    """Guarantee non-crossing, positive quantiles: 0 < q10 <= q25 <= q50 <= q75 <= q90."""
+    stacked = np.sort(np.vstack([q10, q25, q50, q75, q90]), axis=0)
+    return tuple(np.maximum(stacked, 1e-8))
 
 
-def _apply_context_steering_heuristic(
-    last_price: float,
-    q10: np.ndarray,
-    q25: np.ndarray,
-    q50: np.ndarray,
-    q75: np.ndarray,
-    q90: np.ndarray,
-    context_note: str,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool]:
+def _steer_with_keywords(last_price: float, bands: Bands, context_note: str) -> Bands:
     """
-    Lightweight, transparent event-risk heuristic when Chronos-3 native LLM
-    BedrockTranslator is not configured locally. Widens forward uncertainty on
-    macro/earnings/FOMC/CPI volatility notes and nudges skew on directional cues.
+    Adjust a forecast for an event note by keyword matching, not by a language model.
+
+    Any note widens the cone, event words widen it more, and bullish or bearish
+    words shift its median.
     """
-    note = (context_note or "").strip().lower()
-    if not note:
-        return q10, q25, q50, q75, q90, False
+    q10, q25, q50, q75, q90 = bands
+    note = context_note.lower()
 
     vol_keywords = ("fomc", "cpi", "fed", "earnings", "volatility", "volatile", "spike", "rate decision", "nfp", "halving", "event")
     bull_keywords = ("bullish", "rally", "rate cut", "beat", "upgrade", "breakout", "inflow", "surge", "positive")
@@ -232,17 +243,13 @@ def _apply_context_steering_heuristic(
     q25_new = q50_new - (q50 - q25) * (0.5 + 0.5 * vol_mult)
     q75_new = q50_new + (q75 - q50) * (0.5 + 0.5 * vol_mult)
     q90_new = q50_new + (q90 - q50) * vol_mult
-    q10_new, q25_new, q50_new, q75_new, q90_new = _enforce_non_crossing(
-        q10_new, q25_new, q50_new, q75_new, q90_new
-    )
-    return q10_new, q25_new, q50_new, q75_new, q90_new, True
+    return _enforce_non_crossing(q10_new, q25_new, q50_new, q75_new, q90_new)
 
 
 def _statistical_quantile_forecast(
     closes: np.ndarray,
     horizon: int,
-    context_note: str = "",
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool]:
+) -> Bands:
     """
     Strictly causal EWMA drift + EWMA volatility quantile cone fallback.
     Used only when PyTorch/Chronos-3/TimesFM weights are not installed locally.
@@ -252,7 +259,7 @@ def _statistical_quantile_forecast(
     if len(arr) < 10:
         last = float(arr[-1]) if len(arr) else 100.0
         base = np.full(horizon, last, dtype=np.float64)
-        return base * 0.98, base * 0.99, base, base * 1.01, base * 1.02, False
+        return base * 0.98, base * 0.99, base, base * 1.01, base * 1.02
 
     last = float(arr[-1])
     log_rets = np.diff(np.log(arr[-min(len(arr), 256):]))
@@ -278,42 +285,25 @@ def _statistical_quantile_forecast(
     q75 = last * np.exp(drift_path + z_q75 * sigma * sqrt_t)
     q90 = last * np.exp(drift_path + z_q90 * sigma * sqrt_t)
 
-    steered = False
-    if context_note:
-        q10, q25, q50, q75, q90, steered = _apply_context_steering_heuristic(
-            last, q10, q25, q50, q75, q90, context_note
-        )
-    else:
-        q10, q25, q50, q75, q90 = _enforce_non_crossing(q10, q25, q50, q75, q90)
-    return q10, q25, q50, q75, q90, steered
+    return _enforce_non_crossing(q10, q25, q50, q75, q90)
 
 
-def _finalize_result(
+def _build_result(
+    forecast: ModelForecast,
     *,
     symbol: str,
     timeframe: str,
     horizon: int,
     model_requested: str,
-    model_used: str,
-    license_str: str,
     backend_device: str,
-    is_fallback: bool,
     fallback_reason: str,
     latency_ms: float,
     last_price: float,
     last_ts: int,
-    q10: np.ndarray,
-    q25: np.ndarray,
-    q50: np.ndarray,
-    q75: np.ndarray,
-    q90: np.ndarray,
-    context_note: str = "",
-    text_steering_applied: bool = False,
-    horizon_max_override: Optional[float] = None,
-    horizon_min_override: Optional[float] = None,
+    context_note: str,
 ) -> FoundationForecastResult:
-    q10, q25, q50, q75, q90 = _enforce_non_crossing(q10, q25, q50, q75, q90)
-    step_sec = TF_SECONDS.get(timeframe.lower(), 900)
+    q10, q25, q50, q75, q90 = _enforce_non_crossing(*forecast.bands)
+    step_sec = timeframe_seconds(timeframe)
     future_ts = [int(last_ts + step_sec * (i + 1)) for i in range(horizon)]
 
     end_q10 = float(q10[-1])
@@ -331,18 +321,19 @@ def _finalize_result(
     ref_unc = 4.0 if timeframe in ("1d", "4h") else 1.8
     pos_scale = float(max(0.25, min(1.0, ref_unc / max(unc_pct, ref_unc))))
 
-    h_max = float(horizon_max_override) if horizon_max_override is not None else float(np.max(q90))
-    h_min = float(horizon_min_override) if horizon_min_override is not None else float(np.min(q10))
+    h_max = forecast.horizon_max if forecast.horizon_max is not None else float(np.max(q90))
+    h_min = forecast.horizon_min if forecast.horizon_min is not None else float(np.min(q10))
 
     return FoundationForecastResult(
         symbol=symbol.upper(),
         timeframe=timeframe.lower(),
         horizon=horizon,
         model_requested=model_requested,
-        model_used=model_used,
-        license=license_str,
+        model_used=forecast.model,
+        license=" + ".join(forecast.licenses),
+        commercial_use=forecast.commercial_use,
         backend_device=backend_device,
-        is_fallback=is_fallback,
+        is_fallback=bool(fallback_reason),
         fallback_reason=fallback_reason,
         latency_ms=round(latency_ms, 1),
         last_price=round(last_price, 6),
@@ -362,15 +353,14 @@ def _finalize_result(
         suggested_sl=round(h_min, 6),
         suggested_tp=round(h_max, 6),
         context_note=context_note,
-        text_steering_applied=text_steering_applied,
+        text_steering_applied=bool(context_note),
     )
 
 
 class FoundationModelManager:
     """
-    VRAM-aware lazy manager for Amazon Chronos-3 and Google TimesFM 2.5 / 3.0.
-    Guarantees zero OOM on 4 GB NVIDIA cards via fp16 precision, context capping,
-    and sequential GPU unloading in ensemble mode.
+    Loads the forecasting models on first use and keeps them within GPU memory:
+    half precision, capped context, and one model at a time on very small GPUs.
     """
 
     def __init__(self):
@@ -400,7 +390,7 @@ class FoundationModelManager:
         self._timesfm_loaded_id = ""
         self._free_cuda()
 
-    def _load_chronos3(self, size: str) -> Any:
+    def load_chronos3(self, size: str) -> Any:
         meta = CHRONOS3_MODELS.get(size, CHRONOS3_MODELS[self.hw.recommended_chronos_size])
         hf_id = meta["hf_id"]
         if self._chronos_pipeline is not None and self._chronos_loaded_id == hf_id:
@@ -431,11 +421,10 @@ class FoundationModelManager:
         self._chronos_loaded_id = hf_id
         return self._chronos_pipeline
 
-    def _load_timesfm(self, version: str = "3.0") -> Tuple[Any, str]:
-        meta = TIMESFM_MODELS["3.0"]
-        hf_id = meta["hf_id"]
+    def load_timesfm(self, version: str) -> Any:
+        hf_id = TIMESFM_MODELS[version]["hf_id"]
         if self._timesfm_model is not None and self._timesfm_loaded_id == hf_id:
-            return self._timesfm_model, hf_id
+            return self._timesfm_model
 
         if self.hw.low_vram_mode:
             self.unload_chronos()
@@ -454,111 +443,129 @@ class FoundationModelManager:
             per_core_batch_size=8 if self.hw.low_vram_mode else 16,
         )
         self._timesfm_loaded_id = hf_id
-        return self._timesfm_model, hf_id
+        return self._timesfm_model
 
-    def _run_chronos3_arrays(
-        self,
-        symbol: str,
-        df: pd.DataFrame,
-        horizon: int,
-        size: Optional[str] = None,
-        context_note: str = "",
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, str, bool, Optional[float], Optional[float]]:
-        chosen_size = size or self.hw.recommended_chronos_size
-        # 4 GB VRAM safety guard: cap `large` (1.5B, 3.02 GB) down to `base` (473M, 947 MB)
-        if self.hw.device == "cuda" and self.hw.vram_gb <= 5.5 and chosen_size == "large":
-            logger.warning("Downshifting chronos-3-large -> chronos-3-base to prevent 4 GB VRAM OOM")
-            chosen_size = "base"
+    def _run_chronos3(
+        self, symbol: str, df: pd.DataFrame, timeframe: str, horizon: int, size: Optional[str]
+    ) -> ModelForecast:
+        size = size or self.hw.recommended_chronos_size
+        # The 1.5B checkpoint needs 3 GB for its weights alone.
+        if self.hw.device == "cuda" and self.hw.vram_gb <= 5.5 and size == "large":
+            logger.warning("chronos-3-large does not fit in %.1f GB, using chronos-3-base", self.hw.vram_gb)
+            size = "base"
 
-        pipeline = self._load_chronos3(chosen_size)
-        ctx_len = min(len(df), self.hw.recommended_max_context)
-        sub = df.tail(ctx_len)
-        # Build a strictly regular timestamp index so equities weekend/after-hours
-        # gaps never trigger Chronos-3 irregular-frequency validation errors.
-        end_ts = pd.Timestamp(sub.index[-1])
-        if end_ts.tzinfo is not None:
-            end_ts = end_ts.tz_convert("UTC").tz_localize(None)
-        regular_ts = pd.date_range(end=end_ts, periods=len(sub), freq="15min")
-        ctx_df = pd.DataFrame(
+        pipeline = self.load_chronos3(size)
+        context = df.tail(self.hw.recommended_max_context)
+        end = pd.Timestamp(context.index[-1])
+        if end.tzinfo is not None:
+            end = end.tz_convert("UTC").tz_localize(None)
+        # Chronos rejects gaps, and equities have one every night and weekend, so the
+        # bars are laid out back to back. The spacing has to match the timeframe:
+        # the model treats daily data differently from intraday data.
+        spacing = pd.Timedelta(seconds=timeframe_seconds(timeframe))
+        context_df = pd.DataFrame(
             {
                 "item_id": symbol.upper(),
-                "timestamp": regular_ts,
-                "target": sub["close"].to_numpy(dtype=np.float32),
+                "timestamp": pd.date_range(end=end, periods=len(context), freq=spacing),
+                "target": context["close"].to_numpy(dtype=np.float32),
             }
         )
 
         import torch
 
+        def predict(**options: Any) -> pd.DataFrame:
+            return pipeline.predict_df(context_df, prediction_length=horizon, **options)
+
+        horizon_max: Optional[float] = None
+        horizon_min: Optional[float] = None
         with torch.inference_mode():
-            pred_df = pipeline.predict_df(
-                ctx_df,
-                prediction_length=horizon,
-                quantile_levels=[0.1, 0.25, 0.5, 0.75, 0.9],
-            )
-            # Optional Horizon Max / Min Aggregation Head (Chronos-3 unique capability)
-            h_max: Optional[float] = None
-            h_min: Optional[float] = None
+            path = predict(quantile_levels=list(QUANTILES))
             try:
-                max_df = pipeline.predict_df(
-                    ctx_df, prediction_length=horizon, quantile_levels=[0.9], aggregation="max"
-                )
-                min_df = pipeline.predict_df(
-                    ctx_df, prediction_length=horizon, quantile_levels=[0.1], aggregation="min"
-                )
-                h_max = float(max_df["0.9"].iloc[0])
-                h_min = float(min_df["0.1"].iloc[0])
-            except Exception:
-                pass
+                horizon_max = float(predict(quantile_levels=[0.9], aggregation="max")["0.9"].iloc[0])
+                horizon_min = float(predict(quantile_levels=[0.1], aggregation="min")["0.1"].iloc[0])
+            except Exception as exc:
+                logger.info("Chronos-3 horizon extremes unavailable, using the cone's own: %s", exc)
+                horizon_max = horizon_min = None
 
-        q10 = pred_df["0.1"].to_numpy(dtype=np.float64)[:horizon]
-        q25 = pred_df["0.25"].to_numpy(dtype=np.float64)[:horizon]
-        q50 = pred_df["0.5"].to_numpy(dtype=np.float64)[:horizon]
-        q75 = pred_df["0.75"].to_numpy(dtype=np.float64)[:horizon]
-        q90 = pred_df["0.9"].to_numpy(dtype=np.float64)[:horizon]
+        meta = CHRONOS3_MODELS[size]
+        return ModelForecast(
+            bands=tuple(path[str(q)].to_numpy(dtype=np.float64)[:horizon] for q in QUANTILES),
+            model=meta["hf_id"],
+            licenses=(meta["license"],),
+            horizon_max=horizon_max,
+            horizon_min=horizon_min,
+        )
 
-        steered = False
-        if context_note:
-            q10, q25, q50, q75, q90, steered = _apply_context_steering_heuristic(
-                float(sub["close"].iloc[-1]), q10, q25, q50, q75, q90, context_note
-            )
-        return q10, q25, q50, q75, q90, CHRONOS3_MODELS[chosen_size]["hf_id"], steered, h_max, h_min
-
-    def _run_timesfm_arrays(
-        self,
-        df: pd.DataFrame,
-        horizon: int,
-        version: str = "3.0",
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, str]:
-        model, hf_id = self._load_timesfm(version="3.0")
-        ctx_len = min(len(df), self.hw.recommended_max_context)
-        arr = df["close"].to_numpy(dtype=np.float32)[-ctx_len:]
+    def _run_timesfm(self, df: pd.DataFrame, horizon: int, version: str) -> ModelForecast:
+        model = self.load_timesfm(version)
+        context = df["close"].to_numpy(dtype=np.float32)[-self.hw.recommended_max_context:]
 
         import torch
 
         with torch.inference_mode():
-            out = model.predict(
-                context=arr,
+            output = model.predict(
+                context=context,
                 horizon=horizon,
                 return_quantiles=True,
                 make_positive=True,
                 sort_quantiles=True,
             )
-            qs = np.asarray(out.quantiles, dtype=np.float64)
-            # Support both (H, 9) [q10..q90] and (H, 10) [mean, q10..q90] layouts
-            if qs.ndim == 2 and qs.shape[1] >= 10:
-                q10 = qs[:horizon, 1]
-                q25 = 0.5 * (qs[:horizon, 2] + qs[:horizon, 3])
-                q50 = qs[:horizon, 5]
-                q75 = 0.5 * (qs[:horizon, 7] + qs[:horizon, 8])
-                q90 = qs[:horizon, 9]
-            else:
-                q10 = qs[:horizon, 0]
-                q25 = 0.5 * (qs[:horizon, 1] + qs[:horizon, 2])
-                q50 = qs[:horizon, 4]
-                q75 = 0.5 * (qs[:horizon, 6] + qs[:horizon, 7])
-                q90 = qs[:horizon, 8]
+        # One column per decile, q10 to q90. Quartiles are the midpoints around them.
+        deciles = np.asarray(output.quantiles, dtype=np.float64)[:horizon]
+        if deciles.shape != (horizon, 9):
+            raise ValueError(f"Expected 9 deciles for {horizon} bars, got shape {deciles.shape}")
+        meta = TIMESFM_MODELS[version]
+        return ModelForecast(
+            bands=(
+                deciles[:, 0],
+                0.5 * (deciles[:, 1] + deciles[:, 2]),
+                deciles[:, 4],
+                0.5 * (deciles[:, 6] + deciles[:, 7]),
+                deciles[:, 8],
+            ),
+            model=meta["hf_id"],
+            licenses=(meta["license"],),
+        )
 
-        return q10, q25, q50, q75, q90, hf_id
+    def _run_models(
+        self,
+        symbol: str,
+        df: pd.DataFrame,
+        timeframe: str,
+        horizon: int,
+        model: str,
+        chronos_size: Optional[str],
+        timesfm_version: str,
+    ) -> Tuple[List[ModelForecast], List[str]]:
+        """Run every requested model. Returns the forecasts and why any is missing."""
+        runs = {
+            "chronos3": (
+                "Chronos-3",
+                self.hw.chronos_installed,
+                lambda: self._run_chronos3(symbol, df, timeframe, horizon, chronos_size),
+            ),
+            "timesfm": (
+                "TimesFM",
+                self.hw.timesfm_installed,
+                lambda: self._run_timesfm(df, horizon, timesfm_version),
+            ),
+        }
+        if model != "ensemble" and model not in runs:
+            raise ValueError(f"Unknown forecast model '{model}'. Choose chronos3, timesfm or ensemble")
+
+        forecasts: List[ModelForecast] = []
+        problems: List[str] = []
+        for name in runs if model == "ensemble" else (model,):
+            label, installed, run = runs[name]
+            if not (installed and self.hw.torch_installed):
+                problems.append(f"{label} is not installed ({GPU_INSTALL_HINT})")
+                continue
+            try:
+                forecasts.append(run())
+            except Exception as exc:
+                logger.warning("%s forecast failed: %s", label, exc)
+                problems.append(f"{label} failed: {exc}")
+        return forecasts, problems
 
     def forecast(
         self,
@@ -572,138 +579,45 @@ class FoundationModelManager:
         context_note: str = "",
     ) -> FoundationForecastResult:
         """
-        Generate probabilistic quantile forecast cone + risk-sizing metrics.
-        Automatically falls back to transparent statistical quantile cone if GPU/packages
-        are not yet installed on the current host.
+        Forecast quantiles of the close for the next `horizon` bars, with risk metrics.
+
+        An ensemble averages the models that ran. If none could run, the result comes
+        from a statistical cone and carries the reason in `fallback_reason`.
         """
-        t0 = time.perf_counter()
+        started = time.perf_counter()
         horizon = max(4, min(64, int(horizon)))
+        model = model.lower()
+        context_note = (context_note or "").strip()
         closes = df["close"].to_numpy(dtype=np.float64)
         last_price = float(closes[-1])
-        last_idx = df.index[-1]
-        last_ts = int(last_idx.value // 1_000_000_000) if hasattr(last_idx, "value") else int(time.time())
 
-        req = model.lower()
-        fallback_reasons: List[str] = []
-
-        if req == "chronos3":
-            if self.hw.chronos_installed and self.hw.torch_installed:
-                try:
-                    q10, q25, q50, q75, q90, hf_id, steered, h_max, h_min = self._run_chronos3_arrays(
-                        symbol, df, horizon, size=chronos_size, context_note=context_note
-                    )
-                    return _finalize_result(
-                        symbol=symbol, timeframe=timeframe, horizon=horizon,
-                        model_requested=req, model_used=hf_id, license_str="Apache-2.0",
-                        backend_device=self.hw.device, is_fallback=False, fallback_reason="",
-                        latency_ms=(time.perf_counter() - t0) * 1000,
-                        last_price=last_price, last_ts=last_ts,
-                        q10=q10, q25=q25, q50=q50, q75=q75, q90=q90,
-                        context_note=context_note, text_steering_applied=steered,
-                        horizon_max_override=h_max, horizon_min_override=h_min,
-                    )
-                except Exception as exc:
-                    fallback_reasons.append(f"Chronos-3 runtime error: {exc}")
-            else:
-                fallback_reasons.append("chronos-forecasting / torch not installed (run pip install -r requirements-gpu.txt)")
-
-        elif req == "timesfm":
-            if self.hw.timesfm_installed and self.hw.torch_installed:
-                try:
-                    q10, q25, q50, q75, q90, hf_id = self._run_timesfm_arrays(df, horizon, version=timesfm_version)
-                    steered = False
-                    if context_note:
-                        q10, q25, q50, q75, q90, steered = _apply_context_steering_heuristic(
-                            last_price, q10, q25, q50, q75, q90, context_note
-                        )
-                    lic = TIMESFM_MODELS["3.0"]["license"]
-                    return _finalize_result(
-                        symbol=symbol, timeframe=timeframe, horizon=horizon,
-                        model_requested=req, model_used=hf_id, license_str=lic,
-                        backend_device=self.hw.device, is_fallback=False, fallback_reason="",
-                        latency_ms=(time.perf_counter() - t0) * 1000,
-                        last_price=last_price, last_ts=last_ts,
-                        q10=q10, q25=q25, q50=q50, q75=q75, q90=q90,
-                        context_note=context_note, text_steering_applied=steered,
-                    )
-                except Exception as exc:
-                    fallback_reasons.append(f"TimesFM runtime error: {exc}")
-            else:
-                fallback_reasons.append("timesfm / torch not installed (run pip install -r requirements-gpu.txt)")
-
-        elif req == "ensemble":
-            parts: List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
-            used_names: List[str] = []
-            steered_any = False
-            h_max_ov: Optional[float] = None
-            h_min_ov: Optional[float] = None
-
-            if self.hw.chronos_installed and self.hw.torch_installed:
-                try:
-                    c10, c25, c50, c75, c90, cid, c_steered, h_max_ov, h_min_ov = self._run_chronos3_arrays(
-                        symbol, df, horizon, size=chronos_size, context_note=context_note
-                    )
-                    parts.append((c10, c25, c50, c75, c90))
-                    used_names.append(cid)
-                    steered_any = steered_any or c_steered
-                    if self.hw.low_vram_mode:
-                        self.unload_chronos()
-                except Exception as exc:
-                    fallback_reasons.append(f"Chronos-3: {exc}")
-
-            if self.hw.timesfm_installed and self.hw.torch_installed:
-                try:
-                    t10, t25, t50, t75, t90, tid = self._run_timesfm_arrays(df, horizon, version=timesfm_version)
-                    parts.append((t10, t25, t50, t75, t90))
-                    used_names.append(tid)
-                    if self.hw.low_vram_mode:
-                        self.unload_timesfm()
-                except Exception as exc:
-                    fallback_reasons.append(f"TimesFM: {exc}")
-
-            if parts:
-                q10 = np.mean([p[0] for p in parts], axis=0)
-                q25 = np.mean([p[1] for p in parts], axis=0)
-                q50 = np.mean([p[2] for p in parts], axis=0)
-                q75 = np.mean([p[3] for p in parts], axis=0)
-                q90 = np.mean([p[4] for p in parts], axis=0)
-                return _finalize_result(
-                    symbol=symbol, timeframe=timeframe, horizon=horizon,
-                    model_requested=req, model_used=" + ".join(used_names), license_str="Apache-2.0",
-                    backend_device=self.hw.device, is_fallback=False, fallback_reason="",
-                    latency_ms=(time.perf_counter() - t0) * 1000,
-                    last_price=last_price, last_ts=last_ts,
-                    q10=q10, q25=q25, q50=q50, q75=q75, q90=q90,
-                    context_note=context_note, text_steering_applied=steered_any,
-                    horizon_max_override=h_max_ov, horizon_min_override=h_min_ov,
-                )
-            if not fallback_reasons:
-                fallback_reasons.append("Install requirements-gpu.txt on your 4 GB NVIDIA machine for live GPU inference")
-
-        # Transparent, zero-crash statistical quantile fallback
-        q10, q25, q50, q75, q90, steered = _statistical_quantile_forecast(
-            closes, horizon=horizon, context_note=context_note
+        forecasts, problems = self._run_models(
+            symbol, df, timeframe, horizon, model, chronos_size, timesfm_version
         )
-        return _finalize_result(
+        if forecasts:
+            result, device, fallback_reason = _average(forecasts), self.hw.device, ""
+        else:
+            result = ModelForecast(
+                bands=_statistical_quantile_forecast(closes, horizon),
+                model="ewma-quantile-fallback",
+                licenses=("Built-in",),
+            )
+            device, fallback_reason = "cpu", "; ".join(problems)
+        if context_note:
+            result = replace(result, bands=_steer_with_keywords(last_price, result.bands, context_note))
+
+        return _build_result(
+            result,
             symbol=symbol,
             timeframe=timeframe,
             horizon=horizon,
-            model_requested=req,
-            model_used="ewma-quantile-fallback",
-            license_str="Built-in",
-            backend_device="cpu",
-            is_fallback=True,
-            fallback_reason="; ".join(fallback_reasons) or "GPU foundation weights not installed",
-            latency_ms=(time.perf_counter() - t0) * 1000,
+            model_requested=model,
+            backend_device=device,
+            fallback_reason=fallback_reason,
+            latency_ms=(time.perf_counter() - started) * 1000,
             last_price=last_price,
-            last_ts=last_ts,
-            q10=q10,
-            q25=q25,
-            q50=q50,
-            q75=q75,
-            q90=q90,
+            last_ts=int(pd.Timestamp(df.index[-1]).timestamp()),
             context_note=context_note,
-            text_steering_applied=steered,
         )
 
     def score_basket_alpha(
@@ -737,6 +651,7 @@ class FoundationModelManager:
                 "tail_skew": res.tail_skew,
                 "suggested_position_scale": res.suggested_position_scale,
                 "is_fallback": float(res.is_fallback),
+                "commercial_use": float(res.commercial_use),
             }
         return out
 

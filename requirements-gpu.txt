@@ -1,14 +1,12 @@
-# Optional Local GPU Dependencies (4 GB+ NVIDIA CUDA / Apple Silicon MPS)
-# Install PyTorch CUDA first for NVIDIA GPUs:
-#   pip install torch>=2.2.0 --index-url https://download.pytorch.org/whl/cu124
-# Then install these Apache-2.0 Time-Series Foundation Models:
+# Optional forecasting models for a local NVIDIA GPU (4 GB or more) or Apple Silicon.
+#
+# On NVIDIA, install PyTorch from its CUDA index first. Chronos-3 needs torch 2.7 or newer:
+#   pip install "torch>=2.7" --index-url https://download.pytorch.org/whl/cu126
+# Then:
 #   pip install -r requirements-gpu.txt
 
-# Amazon Chronos-3 (Apache-2.0; 4 GB VRAM default: amazon/chronos-3-small, 156M ~320 MB fp16)
-chronos-forecasting>=3.0.0
-accelerate>=0.34.0
-transformers>=4.46.0
+# Amazon Chronos-3. Code and weights: Apache-2.0.
+chronos-forecasting>=3.0.0,<4
 
-# Google Research TimesFM 2.5 (Apache-2.0; 200M ~600 MB fp16)
-timesfm[torch]>=2.0.0
-huggingface-hub>=0.25.0
+# Google TimesFM 3.0. Code: Apache-2.0. Weights: non-commercial use only.
+timesfm[torch]>=3.0.0,<4

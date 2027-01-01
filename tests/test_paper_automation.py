@@ -1,11 +1,10 @@
 """End-to-end paper automation tests using synthetic bars and isolated SQLite."""
-from dataclasses import replace
 from datetime import datetime
 from unittest.mock import Mock
 
 import pytest
-from fastapi.testclient import TestClient
 
+from helpers import local_client
 from dashboard.automation import AutomationRequest, NS, SignalWindow
 from nautilus_engine.data.catalog import generate_synthetic_ohlcv
 from nautilus_engine.features.streaming import StreamingFeatureEngine
@@ -47,27 +46,28 @@ def flat(hub, ts, price, **kwargs):
     hub._ingest_bar("crypto", "BTCUSDT", price, price, price, price, 100, ts, **kwargs)
 
 
-def test_96_partial_updates_are_one_bar_and_time_stop_needs_96_closes(hub):
+def test_partial_updates_are_one_bar_and_time_stop_counts_closed_bars(hub):
     start = seed(hub)
     pos = open_long(hub)
     ledger = hub.crypto_ledger
+    horizon = ledger.exit_policy.max_holding_bars
     engine = ledger.get_engine("BTCUSDT")
     prev = ledger.last_snapshots["BTCUSDT"]
-    for _ in range(96):
+    for _ in range(horizon):
         flat(hub, start + 60 * NS, pos.entry_price, closed=False)
     assert ledger.last_snapshots["BTCUSDT"] is prev
     assert pos.bars_held == 0 and engine.count == 80 and not ledger.trades
     assert len(hub.crypto_symbols["BTCUSDT"].candles) == 81
     assert not hub.crypto_symbols["BTCUSDT"].candles[-1]["closed"]
-    for number in range(1, 97):
+    for number in range(1, horizon + 1):
         ts = start + number * 60 * NS
         flat(hub, ts, pos.entry_price)
         flat(hub, ts, pos.stop_loss)
         flat(hub, ts - 60 * NS, pos.stop_loss, closed=False)
         assert pos.bars_held == number and engine.count == 80 + number
-        assert len(ledger.trades) == int(number == 96)
+        assert len(ledger.trades) == int(number == horizon)
     assert ledger.trades[0].reason == "TIME_STOP"
-    assert len(ledger.equity_curve) == 96
+    assert len(ledger.equity_curve) == horizon
     assert hub.crypto_symbols["BTCUSDT"].candles[-1]["closed"]
 
 
@@ -172,7 +172,7 @@ def test_pause_resume_first_eligible_bar_and_provenance_survive_restart(hub):
 
 def test_settings_are_market_scoped_persistent_and_halt_does_not_rearm(hub):
     from dashboard.nautilus_server import UnifiedMarketHub, app
-    with TestClient(app) as client:
+    with local_client(app) as client:
         cfg = dict(market="crypto", strategy="trend", timeframe="5m", risk_pct=0.25)
         assert client.post("/api/automation", json=cfg).status_code == 200
         assert client.post("/api/automation", json={**cfg, "market": "stocks", "timeframe": "1m"}).status_code == 409
@@ -238,7 +238,7 @@ def test_multi_position_risk_halt_cleans_all_persisted_positions(hub):
     pos = open_long(hub)
     open_long(hub, "ETHUSDT")
     ledger = hub.crypto_ledger
-    ledger.risk = replace(ledger.risk, max_drawdown_pct=0.00001)
+    ledger.equity_monitor.max_drawdown_pct = 0.00001
     flat(hub, start + 60 * NS, pos.entry_price, closed=False)
     assert ledger.kill_switch_active and len(ledger.trades) == 2
     other = UnifiedMarketHub(hub.db.db_path)
@@ -251,7 +251,7 @@ def test_incremental_websocket_preserves_closing_tick_and_refreshes_on_reconnect
     start = seed(hub)
     ts = start + 60 * NS
     flat(hub, ts, 100, closed=False)
-    with TestClient(app) as client:
+    with local_client(app) as client:
         with client.websocket_connect("/ws/crypto?stream=delta") as ws:
             first = ws.receive_json()
             assert not first.get("delta") and len(first["coins"]["BTCUSDT"]["candles"]) == 81
@@ -307,3 +307,24 @@ def test_three_symbol_feed_size_budget_and_idle_tick(hub):
     )]
     print("Uncompressed JSON bytes (full, changed, idle)", lengths)
     assert lengths[1] < lengths[0] * 0.05 and lengths[2] < 2000
+
+
+def test_an_operator_reset_survives_a_restart(hub):
+    """A restart must not rebuild the old equity peak from past trades and halt again."""
+    ledger = hub.crypto_ledger
+    seed(hub)
+    for move in (3.0, 0.2):     # a large win, then a large loss
+        pos = open_long(hub)
+        hub.persist_trade("crypto", ledger.close_position("BTCUSDT", pos.entry_price * move, reason="TEST"))
+        hub.delete_persisted_position("crypto", pos.id)
+        ledger._check_risk_guardrails()
+    assert ledger.kill_switch_active
+
+    ledger.reset_kill_switch()
+    hub.automation["crypto"].save()
+    restarted = type(hub)(db_path=hub.db.db_path).crypto_ledger
+
+    assert restarted.total_equity() == pytest.approx(ledger.total_equity())
+    restarted._check_risk_guardrails()
+    assert not restarted.kill_switch_active
+    assert restarted.drawdown_pct() == pytest.approx(0.0)

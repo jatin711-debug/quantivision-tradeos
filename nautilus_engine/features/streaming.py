@@ -17,7 +17,6 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Deque, Dict, List, Optional
 
-import numpy as np
 import pandas as pd
 
 from nautilus_trader.indicators import (
@@ -42,6 +41,16 @@ from nautilus_trader.indicators import (
 from nautilus_trader.model.data import Bar
 
 from nautilus_engine.features.price_action import CausalPriceActionTracker, PriceActionSnapshot
+
+
+# Bump whenever the meaning or order of `FeatureSnapshot.to_ml_vector` changes.
+# Models record the version they were trained on and refuse to load on a mismatch.
+#   2: vol_ratio is ATR(14) / ATR(28). Version 1 had it inverted.
+FEATURE_SCHEMA_VERSION = 2
+
+# ATR(14) / ATR(28) above which volatility counts as expanding. On Binance
+# BTC/ETH/SOL candles from 1m to 1d this marks roughly the top 5% of bars.
+HIGH_VOL_RATIO = 1.30
 
 
 class MarketRegime(str, Enum):
@@ -141,7 +150,7 @@ class FeatureSnapshot:
     dc_upper: float
     dc_lower: float
     dc_pos: float
-    vol_ratio: float
+    vol_ratio: float   # ATR(14) / ATR(28): above 1.0 when volatility is expanding
 
     # Trend Strength & Regression
     efficiency_ratio: float
@@ -491,7 +500,9 @@ class StreamingFeatureEngine:
         dc_l = self.dc_20.lower if self.dc_20.initialized else low
         dc_pos = (close - dc_l) / max(dc_u - dc_l, 1e-9)
 
-        vol_ratio_val = self.vol_ratio.value if self.vol_ratio.initialized else 1.0
+        # Nautilus reports slow / fast, which falls as volatility rises. Invert it.
+        slow_over_fast = self.vol_ratio.value if self.vol_ratio.initialized else 1.0
+        vol_ratio_val = 1.0 / slow_over_fast if slow_over_fast > 1e-9 else 1.0
         er_val = self.er_10.value if self.er_10.initialized else 0.0
         dm_pos = self.dm_14.pos if self.dm_14.initialized else 0.0
         dm_neg = self.dm_14.neg if self.dm_14.initialized else 0.0
@@ -625,7 +636,7 @@ class StreamingFeatureEngine:
     ) -> MarketRegime:
         if not initialized:
             return MarketRegime.WARMUP
-        if vol_ratio > 1.85:
+        if vol_ratio > HIGH_VOL_RATIO:
             return MarketRegime.HIGH_VOL
         if er >= 0.30:
             if ema9 > ema21 > ema50:

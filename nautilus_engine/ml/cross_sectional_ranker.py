@@ -23,7 +23,6 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-import joblib
 import numpy as np
 import pandas as pd
 from lightgbm import LGBMRegressor
@@ -31,6 +30,8 @@ from scipy.stats import spearmanr
 from xgboost import XGBRegressor
 
 from nautilus_engine.features.streaming import FeatureSnapshot, StreamingFeatureEngine
+from nautilus_engine.ml.persistence import load_model, save_model
+from nautilus_engine.trading.allocation import CLOSE_WINDOW, MOMENTUM_FEATURES, momentum
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +74,12 @@ class CrossSectionalMLConfig:
 
 @dataclass
 class CrossSectionalMLMetrics:
-    """Strictly out-of-sample cross-sectional ranking diagnostics."""
+    """
+    Ranking diagnostics on the validation tail held out of training.
+
+    That tail sits inside the data given to `fit`. For performance on a later,
+    truly unseen period use `PurgedCrossSectionalRanker.rank_ic`.
+    """
 
     train_rows: int = 0
     val_rows: int = 0
@@ -115,19 +121,13 @@ def compute_symbol_panel_features(
         ts_ns = int(ts.value) if hasattr(ts, "value") else int(i)
         snap = engine.update_ohlcv(opens[i], highs[i], lows[i], closes[i], volumes[i], ts_ns)
         if snap.initialized and i >= warmup_bars:
-            mom_60_skip5 = (closes[i - 5] / max(closes[i - 65], 1e-9)) - 1.0
-            mom_20 = (closes[i - 1] / max(closes[i - 21], 1e-9)) - 1.0
-            mom_120_skip5 = (
-                (closes[i - 5] / max(closes[i - 125], 1e-9)) - 1.0
-                if i >= 125
-                else mom_60_skip5
-            )
-            vec = snap.to_ml_vector() + [mom_60_skip5, mom_20, mom_120_skip5]
+            recent = closes[max(0, i + 1 - CLOSE_WINDOW): i + 1]
+            vec = snap.to_ml_vector() + momentum(recent).as_features()
             rows.append(vec)
             valid_ts.append(ts)
             valid_close.append(closes[i])
 
-    cols = base_names + ["mom_60_skip5", "mom_20", "mom_120_skip5"]
+    cols = base_names + MOMENTUM_FEATURES
     out = pd.DataFrame(rows, columns=cols)
     out["timestamp"] = valid_ts
     out["symbol"] = symbol.upper()
@@ -157,7 +157,7 @@ class PurgedCrossSectionalRanker:
         self.config = config or CrossSectionalMLConfig()
         self.feature_names: List[str] = (
             FeatureSnapshot.ml_feature_names()
-            + ["mom_60_skip5", "mom_20", "mom_120_skip5"]
+            + MOMENTUM_FEATURES
             + [f"cs_rank_{c}" for c in CROSS_SECTIONAL_RANK_COLS]
         )
         self.lgb_model: Optional[LGBMRegressor] = None
@@ -265,24 +265,7 @@ class PurgedCrossSectionalRanker:
         self.xgb_model.fit(X_train, y_train)
         self.is_fitted = True
 
-        # Strictly Out-Of-Sample Rank IC & Top-Minus-Bottom Spread
-        val_preds = self._predict_df(val_df[self.feature_names])
-        val_eval = val_df[["timestamp", "symbol", "excess_ret"]].copy()
-        val_eval["pred"] = val_preds
-
-        ics: List[float] = []
-        spreads_bps: List[float] = []
-        for _, grp in val_eval.groupby("timestamp"):
-            if len(grp) < 3:
-                continue
-            rho, _ = spearmanr(grp["pred"], grp["excess_ret"])
-            if np.isfinite(rho):
-                ics.append(float(rho))
-            ordered = grp.sort_values("pred", ascending=False)
-            k = max(1, len(ordered) // 3)
-            spread = float(ordered.head(k)["excess_ret"].mean() - ordered.tail(k)["excess_ret"].mean())
-            spreads_bps.append(spread * 10_000.0)
-
+        ics, spreads_bps = self._score_ranking(val_df)
         mean_ic = float(np.mean(ics)) if ics else 0.0
         std_ic = float(np.std(ics)) if len(ics) > 1 else 0.0
         icir = (mean_ic / std_ic) if std_ic > 1e-9 else 0.0
@@ -306,7 +289,7 @@ class PurgedCrossSectionalRanker:
             top_features=top_feats,
         )
         logger.info(
-            "PurgedCrossSectionalRanker OOS: RankIC=%.4f ICIR=%.3f Top-Bot=%.1fbps (train=%d, val=%d, purged=%d)",
+            "PurgedCrossSectionalRanker validation: RankIC=%.4f ICIR=%.3f Top-Bot=%.1fbps (train=%d, val=%d, purged=%d)",
             self.metrics.val_mean_rank_ic,
             self.metrics.val_icir,
             self.metrics.val_top_minus_bottom_bps,
@@ -315,6 +298,38 @@ class PurgedCrossSectionalRanker:
             self.metrics.purged_timestamps,
         )
         return self.metrics
+
+    def rank_ic(
+        self,
+        data_by_symbol: Dict[str, pd.DataFrame],
+        start: pd.Timestamp,
+        warmup_bars: int = 65,
+    ) -> float:
+        """Mean rank IC from `start` onwards. Earlier bars only warm up features."""
+        panel = self.build_panel(data_by_symbol, warmup_bars=warmup_bars)
+        ics, _ = self._score_ranking(panel.loc[panel["timestamp"] >= start])
+        return round(float(np.mean(ics)), 4) if ics else 0.0
+
+    def _score_ranking(self, panel: pd.DataFrame) -> Tuple[List[float], List[float]]:
+        """Per-timestamp Spearman rank IC, and top-minus-bottom tercile spread in bps."""
+        if panel.empty:
+            return [], []
+        scored = panel[["timestamp", "symbol", "excess_ret"]].copy()
+        scored["pred"] = self._predict_df(panel[self.feature_names])
+
+        ics: List[float] = []
+        spreads_bps: List[float] = []
+        for _, grp in scored.groupby("timestamp"):
+            if len(grp) < 3:
+                continue
+            rho, _ = spearmanr(grp["pred"], grp["excess_ret"])
+            if np.isfinite(rho):
+                ics.append(float(rho))
+            ordered = grp.sort_values("pred", ascending=False)
+            k = max(1, len(ordered) // 3)
+            spread = float(ordered.head(k)["excess_ret"].mean() - ordered.tail(k)["excess_ret"].mean())
+            spreads_bps.append(spread * 10_000.0)
+        return ics, spreads_bps
 
     def _predict_df(self, X_df: pd.DataFrame) -> np.ndarray:
         if not self.is_fitted or self.lgb_model is None or self.xgb_model is None:
@@ -343,18 +358,7 @@ class PurgedCrossSectionalRanker:
         for sym, snap in snapshots_by_symbol.items():
             if not snap.initialized:
                 continue
-            closes = closes_by_symbol.get(sym, [])
-            if len(closes) >= 65:
-                mom_60_skip5 = (closes[-6] / max(closes[-65], 1e-9)) - 1.0
-            elif len(closes) >= 20:
-                mom_60_skip5 = (closes[-4] / max(closes[0], 1e-9)) - 1.0
-            else:
-                mom_60_skip5 = 0.0
-
-            mom_20 = (closes[-2] / max(closes[-21], 1e-9)) - 1.0 if len(closes) >= 21 else mom_60_skip5
-            mom_120_skip5 = (closes[-6] / max(closes[0], 1e-9)) - 1.0 if len(closes) >= 120 else mom_60_skip5
-
-            vec = snap.to_ml_vector() + [mom_60_skip5, mom_20, mom_120_skip5]
+            vec = snap.to_ml_vector() + momentum(closes_by_symbol[sym]).as_features()
             if all(math.isfinite(v) for v in vec):
                 rows.append(vec)
                 syms.append(sym)
@@ -362,7 +366,7 @@ class PurgedCrossSectionalRanker:
         if len(syms) < 2:
             return {sym: 0.0 for sym in snapshots_by_symbol}
 
-        df = pd.DataFrame(rows, columns=base_names + ["mom_60_skip5", "mom_20", "mom_120_skip5"])
+        df = pd.DataFrame(rows, columns=base_names + MOMENTUM_FEATURES)
         df["timestamp"] = 0
         df = add_cross_sectional_ranks(df)
 
@@ -373,28 +377,8 @@ class PurgedCrossSectionalRanker:
         return {sym: float(z) for sym, z in zip(syms, z_preds)}
 
     def save(self, path: str | Path) -> Path:
-        p = Path(path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        joblib.dump(
-            {
-                "config": self.config,
-                "feature_names": self.feature_names,
-                "lgb_model": self.lgb_model,
-                "xgb_model": self.xgb_model,
-                "metrics": self.metrics,
-                "is_fitted": self.is_fitted,
-            },
-            p,
-        )
-        return p
+        return save_model(self, path)
 
     @classmethod
     def load(cls, path: str | Path) -> "PurgedCrossSectionalRanker":
-        payload = joblib.load(Path(path))
-        obj = cls(config=payload["config"])
-        obj.feature_names = payload["feature_names"]
-        obj.lgb_model = payload["lgb_model"]
-        obj.xgb_model = payload["xgb_model"]
-        obj.metrics = payload["metrics"]
-        obj.is_fitted = payload["is_fitted"]
-        return obj
+        return load_model(cls, path)

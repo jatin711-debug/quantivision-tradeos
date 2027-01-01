@@ -10,34 +10,30 @@ Every subclass runs 100% IDENTICAL code across BacktestEngine and Live TradingNo
 
 from __future__ import annotations
 
-from collections import deque
 from dataclasses import dataclass
-from decimal import Decimal
-from typing import Any, Callable, Deque, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from nautilus_trader.config import StrategyConfig
+from nautilus_trader.core.data import Data
 from nautilus_trader.model.data import Bar, BarType, QuoteTick
 from nautilus_trader.model.enums import LiquiditySide, OrderSide, PositionSide, TimeInForce
-from nautilus_trader.model.events import OrderFilled, PositionClosed, PositionOpened
+from nautilus_trader.model.events import OrderFilled, PositionChanged, PositionClosed, PositionOpened
 from nautilus_trader.model.identifiers import ClientOrderId, InstrumentId
 from nautilus_trader.model.instruments import Instrument
-from nautilus_trader.model.objects import Price, Quantity
+from nautilus_trader.model.objects import Quantity
 from nautilus_trader.trading.strategy import Strategy
 
+from nautilus_engine.config import ExecutionCostProfile, RiskGuardrailConfig
 from nautilus_engine.features.ofi import OrderFlowImbalanceTracker
 from nautilus_engine.features.streaming import FeatureSnapshot, StreamingFeatureEngine
+from nautilus_engine.trading.costs import clears_costs, round_trip_cost_bps
+from nautilus_engine.trading.exits import BracketState, ExitPolicy
+from nautilus_engine.trading.risk import BreachKind, EquityMonitor, loss_cooldown_bars
+from nautilus_engine.trading.signals import SignalDecision
+from nautilus_engine.trading.sizing import EntryBracket, entry_bracket, risk_sized_quantity
 
-
-@dataclass(frozen=True)
-class SignalDecision:
-    """Alpha signal emitted by a strategy subclass on each bar."""
-
-    direction: int          # +1 = LONG, -1 = SHORT, 0 = HOLD/NONE
-    confidence: float       # [0.0, 1.0]
-    stop_atr_mult: float    # Initial stop distance in ATR multiples
-    tp_atr_mult: float      # Initial take-profit distance in ATR multiples
-    reason: str = ""
-    size_scale: float = 1.0 # Optional conviction/volatility multiplier (0..1]
+NO_SIGNAL = SignalDecision(direction=0, confidence=0.0, stop_atr_mult=2.0, tp_atr_mult=3.0)
+DAY_NANOS = 86_400_000_000_000
 
 
 @dataclass
@@ -71,7 +67,9 @@ class InstitutionalStrategyConfig(StrategyConfig, frozen=True):
     bar_type: str
     allow_shorting: bool = True
     use_quote_ticks: bool = False
+    use_order_flow: bool = False            # Needs real L1 quotes. Synthetic ones carry no flow.
     warmup_bars: int = 55
+    history_warmup_bars: int = 0            # Live only: bars to request before trading starts
 
     # HFT-Style Maker-First Execution Controls
     use_maker_entries: bool = True          # Post-Only passive limit entry anchored at touch
@@ -79,24 +77,49 @@ class InstitutionalStrategyConfig(StrategyConfig, frozen=True):
     maker_timeout_bars: int = 2             # Cancel stale unfilled maker order to avoid adverse selection
     maker_fallback_to_market: bool = False  # If True, cross spread after timeout on high-conviction signals
 
-    # Risk & Position Sizing Guardrails
-    risk_per_trade_pct: float = 0.01
-    max_position_notional_pct: float = 0.25
-    max_daily_loss_pct: float = 0.03
-    max_drawdown_pct: float = 0.12
-    cooldown_bars_after_loss: int = 3
-    max_consecutive_losses: int = 4
-    min_reward_to_cost_ratio: float = 2.0
+    # Risk & position sizing guardrails. Build these with `risk_settings()`.
+    risk_per_trade_pct: float = RiskGuardrailConfig.risk_per_trade_pct
+    max_position_notional_pct: float = RiskGuardrailConfig.max_position_notional_pct
+    max_daily_loss_pct: float = RiskGuardrailConfig.max_daily_loss_pct
+    max_drawdown_pct: float = RiskGuardrailConfig.max_drawdown_pct
+    cooldown_bars_after_loss: int = RiskGuardrailConfig.cooldown_bars_after_loss
+    max_consecutive_losses: int = RiskGuardrailConfig.max_consecutive_losses
+    min_reward_to_cost_ratio: float = RiskGuardrailConfig.min_reward_to_cost_ratio
     estimated_round_trip_cost_bps: float = 12.0  # Fees + full spread estimate
 
-    # Trailing Stop Management
-    enable_trailing_stop: bool = True
-    breakeven_trigger_r: float = 1.5        # Move stop to breakeven at +1.5R (avoid choking winners)
-    trailing_atr_mult: float = 2.5          # Trail 2.5x ATR behind peak favorable price
-    max_holding_bars: int = 120             # Time-stop exit to avoid dead capital
+    # Trailing stop management. See ExitPolicy.
+    enable_trailing_stop: bool = ExitPolicy.trailing_enabled
+    breakeven_trigger_r: float = ExitPolicy.breakeven_trigger_r
+    trailing_atr_mult: float = ExitPolicy.trailing_atr_mult
+    max_holding_bars: int = ExitPolicy.max_holding_bars
 
     # Telemetry
     record_telemetry: bool = True
+
+    def exit_policy(self) -> ExitPolicy:
+        return ExitPolicy(
+            breakeven_trigger_r=self.breakeven_trigger_r,
+            trailing_atr_mult=self.trailing_atr_mult,
+            max_holding_bars=self.max_holding_bars,
+            trailing_enabled=self.enable_trailing_stop,
+        )
+
+
+def risk_settings(
+    risk: RiskGuardrailConfig, costs: ExecutionCostProfile, *, maker_entry: bool,
+) -> Dict[str, Any]:
+    """Strategy config fields derived from the account's guardrails and venue costs."""
+    return {
+        "use_maker_entries": maker_entry,
+        "risk_per_trade_pct": risk.risk_per_trade_pct,
+        "max_position_notional_pct": risk.max_position_notional_pct,
+        "max_daily_loss_pct": risk.max_daily_loss_pct,
+        "max_drawdown_pct": risk.max_drawdown_pct,
+        "cooldown_bars_after_loss": risk.cooldown_bars_after_loss,
+        "max_consecutive_losses": risk.max_consecutive_losses,
+        "min_reward_to_cost_ratio": risk.min_reward_to_cost_ratio,
+        "estimated_round_trip_cost_bps": round_trip_cost_bps(costs, maker_entry=maker_entry),
+    }
 
 
 class InstitutionalStrategyBase(Strategy):
@@ -120,38 +143,30 @@ class InstitutionalStrategyBase(Strategy):
         self.telemetry_history: List[TelemetryEvent] = []
         self.equity_history: List[tuple[int, float, float]] = []
 
-        # Active position tracking (mirrors venue position with ATR stop/target state)
-        self._active_side: Optional[PositionSide] = None
-        self._entry_price: float = 0.0
-        self._stop_price: float = 0.0
-        self._initial_risk_per_unit: float = 0.0
-        self._take_profit_price: float = 0.0
-        self._pending_stop_dist: float = 0.0
-        self._pending_tp_dist: float = 0.0
-        self._peak_price: float = 0.0
-        self._trough_price: float = 0.0
-        self._bars_in_position: int = 0
-        self._trailing_active: bool = False
+        # Protective state of the open position, and the bracket awaiting a fill
+        self._exit_policy = config.exit_policy()
+        self._position: Optional[BracketState] = None
+        self._pending_bracket: Optional[EntryBracket] = None
 
         # Maker-First passive order management
         self._pending_entry_order_id: Optional[ClientOrderId] = None
         self._pending_entry_bars: int = 0
-        self._pending_entry_side: Optional[OrderSide] = None
-        self._pending_entry_qty: Optional[Quantity] = None
         self.maker_fills: int = 0
         self.taker_fills: int = 0
         self.cancelled_stale_maker_orders: int = 0
 
         # Portfolio & Risk Guardrail State
+        self._risk = RiskGuardrailConfig(
+            cooldown_bars_after_loss=config.cooldown_bars_after_loss,
+            max_consecutive_losses=config.max_consecutive_losses,
+        )
+        self._equity_monitor = EquityMonitor(config.max_drawdown_pct, config.max_daily_loss_pct)
         self._initial_equity: float = 0.0
-        self._peak_equity: float = 0.0
-        self._day_start_equity: float = 0.0
-        self._current_day_ordinal: int = -1
         self._consecutive_losses: int = 0
         self._cooldown_remaining: int = 0
         self._kill_switch_active: bool = False
         self._kill_switch_reason: str = ""
-        self._order_timestamps_ns: Deque[int] = deque(maxlen=64)
+        self._halted_by: Optional[BreachKind] = None
         self._last_bid: Optional[float] = None
         self._last_ask: Optional[float] = None
 
@@ -171,9 +186,11 @@ class InstitutionalStrategyBase(Strategy):
             return
 
         self._initial_equity = self._get_account_equity()
-        self._peak_equity = self._initial_equity
-        self._day_start_equity = self._initial_equity
+        self._equity_monitor.rebase(self._initial_equity)
 
+        if self.config.history_warmup_bars > 0:
+            span = self.bar_type.spec.timedelta * self.config.history_warmup_bars
+            self.request_bars(self.bar_type, start=self.clock.utc_now() - span)
         self.subscribe_bars(self.bar_type)
         if self.config.use_quote_ticks:
             self.subscribe_quote_ticks(self.instrument_id)
@@ -182,42 +199,45 @@ class InstitutionalStrategyBase(Strategy):
         self.cancel_all_orders(self.instrument_id)
         self.close_all_positions(self.instrument_id)
 
+    def on_historical_data(self, data: Data) -> None:
+        """Seed indicators from requested history. Never trades on it."""
+        if isinstance(data, Bar) and data.bar_type == self.bar_type and self._is_new(data):
+            self.feature_engine.update_bar(data)
+
     def on_quote_tick(self, tick: QuoteTick) -> None:
         self._last_bid = float(tick.bid_price)
         self._last_ask = float(tick.ask_price)
-        self.ofi_tracker.update_quote(tick)
+        if self.config.use_order_flow:
+            self.ofi_tracker.update_quote(tick)
 
     def on_bar(self, bar: Bar) -> None:
+        if not self._is_new(bar):
+            return
         snap = self.feature_engine.update_bar(bar)
-        close = snap.close
 
         # Update equity & daily/drawdown risk monitors
-        equity = self._get_account_equity(mark_price=close)
+        equity = self._get_account_equity(mark_price=snap.close)
         self._update_risk_monitors(bar.ts_event, equity)
 
         # 1. Always manage open position stops/targets/kill-switch first
-        self._sync_and_manage_position(snap)
+        self._manage_position(snap)
 
         # 1b. Manage any resting passive maker entry order (cancel stale quotes!)
-        self._manage_pending_maker_order(snap)
+        self._manage_pending_maker_order()
 
         # 2. Evaluate strategy alpha signal
-        decision = SignalDecision(direction=0, confidence=0.0, stop_atr_mult=2.0, tp_atr_mult=3.0)
+        decision = NO_SIGNAL
         if snap.initialized and not self._kill_switch_active:
             if self._cooldown_remaining > 0:
                 self._cooldown_remaining -= 1
-            elif self._active_side is None and self._pending_entry_order_id is None:
+            elif self._position is None and self._pending_entry_order_id is None:
                 decision = self.evaluate_signal(snap)
                 if decision.direction != 0:
                     self._try_enter_position(snap, decision, equity)
 
         # 3. Always record lightweight equity curve for exact Sharpe/Sortino/MaxDD
-        dd_pct = (
-            (self._peak_equity - equity) / max(self._peak_equity, 1e-9)
-            if self._peak_equity > 0
-            else 0.0
-        )
-        self.equity_history.append((int(bar.ts_event), round(equity, 2), round(dd_pct, 5)))
+        drawdown = self._equity_monitor.drawdown(equity)
+        self.equity_history.append((int(bar.ts_event), round(equity, 2), round(drawdown, 5)))
 
         # 4. Emit full indicator telemetry when requested
         if self.config.record_telemetry or self.telemetry_callback is not None:
@@ -227,65 +247,60 @@ class InstitutionalStrategyBase(Strategy):
             if self.telemetry_callback is not None:
                 self.telemetry_callback(evt)
 
+    def _is_new(self, bar: Bar) -> bool:
+        """History and the live stream can overlap. Count every bar once."""
+        last = self.feature_engine.last_snapshot
+        return last is None or bar.ts_event > last.ts_ns
+
     def on_order_filled(self, event: OrderFilled) -> None:
-        self._order_timestamps_ns.append(event.ts_event)
         if event.liquidity_side == LiquiditySide.MAKER:
             self.maker_fills += 1
         else:
             self.taker_fills += 1
-        if self._pending_entry_order_id is not None and event.client_order_id == self._pending_entry_order_id:
-            self._pending_entry_order_id = None
-            self._pending_entry_bars = 0
-            self._pending_entry_side = None
-            self._pending_entry_qty = None
+        # A partial fill leaves the remainder resting, still subject to its timeout.
+        if event.client_order_id == self._pending_entry_order_id:
+            order = self.cache.order(event.client_order_id)
+            if order is None or order.is_closed:
+                self._clear_pending_entry()
 
     def on_position_opened(self, event: PositionOpened) -> None:
-        self._active_side = event.side
-        self._entry_price = float(event.avg_px_open)
-        self._peak_price = self._entry_price
-        self._trough_price = self._entry_price
-        self._bars_in_position = 0
-        self._trailing_active = False
-        # Re-anchor exact stop & target around actual fill price
-        if self._pending_stop_dist > 0 and self._pending_tp_dist > 0:
-            if event.side == PositionSide.LONG:
-                self._stop_price = self._entry_price - self._pending_stop_dist
-                self._take_profit_price = self._entry_price + self._pending_tp_dist
-            else:
-                self._stop_price = self._entry_price + self._pending_stop_dist
-                self._take_profit_price = self._entry_price - self._pending_tp_dist
-            self._initial_risk_per_unit = self._pending_stop_dist
+        """Anchor the stop and target to the actual fill, not the signal price."""
+        if self._pending_bracket is None:
+            self.log.error(f"Position {event.position_id} opened without a bracket; closing it")
+            self.close_all_positions(self.instrument_id)
+            return
+        self._position = BracketState.open(
+            direction=1 if event.side == PositionSide.LONG else -1,
+            entry_price=float(event.avg_px_open),
+            bracket=self._pending_bracket,
+        )
+
+    def on_position_changed(self, event: PositionChanged) -> None:
+        if self._position is not None:
+            self._position.entry_price = float(event.avg_px_open)
 
     def on_position_closed(self, event: PositionClosed) -> None:
         realized = float(event.realized_pnl.as_double()) if event.realized_pnl is not None else 0.0
+        position = self._position
         self.completed_trades.append(
             {
                 "position_id": str(event.position_id),
                 "symbol": str(self.instrument_id.symbol),
-                "side": "LONG" if self._active_side == PositionSide.LONG else "SHORT",
-                "entry_price": self._entry_price,
+                "side": "LONG" if event.entry == OrderSide.BUY else "SHORT",
+                "entry_price": float(event.avg_px_open),
                 "exit_price": float(event.avg_px_close),
                 "realized_pnl": realized,
                 "ts_opened": int(event.ts_opened),
                 "ts_closed": int(event.ts_closed),
-                "bars_held": self._bars_in_position,
+                "bars_held": position.bars_held if position else 0,
             }
         )
         if realized < 0:
             self._consecutive_losses += 1
-            self._cooldown_remaining = self.config.cooldown_bars_after_loss
-            if self._consecutive_losses >= self.config.max_consecutive_losses:
-                self._cooldown_remaining = max(self._cooldown_remaining, self.config.cooldown_bars_after_loss * 3)
+            self._cooldown_remaining = loss_cooldown_bars(self._consecutive_losses, self._risk)
         else:
             self._consecutive_losses = 0
-
-        self._active_side = None
-        self._entry_price = 0.0
-        self._stop_price = 0.0
-        self._take_profit_price = 0.0
-        self._initial_risk_per_unit = 0.0
-        self._bars_in_position = 0
-        self._trailing_active = False
+        self._position = None
 
     # ------------------------------------------------------------------
     # Subclass Hook
@@ -299,19 +314,36 @@ class InstitutionalStrategyBase(Strategy):
     # External Controls (Dashboard Kill Switch)
     # ------------------------------------------------------------------
 
-    def trigger_kill_switch(self, reason: str = "Manual Kill Switch") -> None:
-        if not self._kill_switch_active:
-            self._kill_switch_active = True
-            self._kill_switch_reason = reason
-            self.log.warning(f"KILL SWITCH TRIGGERED: {reason}")
-            self.cancel_all_orders(self.instrument_id)
-            self.close_all_positions(self.instrument_id)
+    @property
+    def kill_switch_active(self) -> bool:
+        return self._kill_switch_active
+
+    @property
+    def kill_switch_reason(self) -> str:
+        return self._kill_switch_reason
+
+    def trigger_kill_switch(
+        self, reason: str = "Manual Kill Switch", breach: Optional[BreachKind] = None,
+    ) -> None:
+        if self._kill_switch_active:
+            return
+        self._kill_switch_active = True
+        self._kill_switch_reason = reason
+        self._halted_by = breach
+        self.log.warning(f"KILL SWITCH TRIGGERED: {reason}")
+        self.cancel_all_orders(self.instrument_id)
+        self.close_all_positions(self.instrument_id)
 
     def reset_kill_switch(self) -> None:
-        self._kill_switch_active = False
-        self._kill_switch_reason = ""
+        self._clear_kill_switch()
         self._consecutive_losses = 0
         self._cooldown_remaining = 0
+        self._equity_monitor.rebase(self._get_account_equity())
+
+    def _clear_kill_switch(self) -> None:
+        self._kill_switch_active = False
+        self._kill_switch_reason = ""
+        self._halted_by = None
 
     # ------------------------------------------------------------------
     # Risk, Sizing & Position Management
@@ -342,34 +374,13 @@ class InstitutionalStrategyBase(Strategy):
     def _update_risk_monitors(self, ts_ns: int, equity: float) -> None:
         if equity <= 0:
             return
-        if self._initial_equity <= 0:
-            self._initial_equity = equity
-            self._peak_equity = equity
-            self._day_start_equity = equity
-
-        day_ordinal = int(ts_ns // 86_400_000_000_000)
-        if day_ordinal != self._current_day_ordinal:
-            self._current_day_ordinal = day_ordinal
-            self._day_start_equity = equity
-            # Auto-clear daily loss pause on new trading day (keep max-DD kill switch sticky)
-            if self._kill_switch_active and "Daily loss" in self._kill_switch_reason:
-                self._kill_switch_active = False
-                self._kill_switch_reason = ""
-
-        if equity > self._peak_equity:
-            self._peak_equity = equity
-
-        dd_pct = (self._peak_equity - equity) / max(self._peak_equity, 1e-9)
-        daily_loss_pct = (self._day_start_equity - equity) / max(self._day_start_equity, 1e-9)
-
-        if dd_pct >= self.config.max_drawdown_pct:
-            self.trigger_kill_switch(
-                f"Max drawdown breached ({dd_pct:.2%} >= {self.config.max_drawdown_pct:.2%})"
-            )
-        elif daily_loss_pct >= self.config.max_daily_loss_pct:
-            self.trigger_kill_switch(
-                f"Daily loss limit breached ({daily_loss_pct:.2%} >= {self.config.max_daily_loss_pct:.2%})"
-            )
+        day = int(ts_ns // DAY_NANOS)
+        # A daily-loss halt ends with the day. A drawdown halt needs an operator.
+        if day != self._equity_monitor.day and self._halted_by is BreachKind.DAILY_LOSS:
+            self._clear_kill_switch()
+        breach = self._equity_monitor.update(equity, day)
+        if breach is not None:
+            self.trigger_kill_switch(breach.message, breach.kind)
 
     def _try_enter_position(
         self,
@@ -382,180 +393,118 @@ class InstitutionalStrategyBase(Strategy):
         if decision.direction == -1 and not self.config.allow_shorting:
             return
 
-        atr = max(snap.atr_14, snap.close * 0.001)
-        stop_dist = atr * decision.stop_atr_mult
-        tp_dist = atr * decision.tp_atr_mult
-
-        # Institutional Fee-Edge Gate: refuse trades whose TP doesn't clear costs
-        expected_tp_bps = (tp_dist / max(snap.close, 1e-9)) * 10_000.0
-        min_required_bps = self.config.estimated_round_trip_cost_bps * self.config.min_reward_to_cost_ratio
-        if expected_tp_bps < min_required_bps:
+        bracket = entry_bracket(snap.atr_14, snap.close, decision.stop_atr_mult, decision.tp_atr_mult)
+        if not clears_costs(
+            bracket.target_distance, snap.close,
+            self.config.estimated_round_trip_cost_bps, self.config.min_reward_to_cost_ratio,
+        ):
             self.blocked_signals_count += 1
             return
 
-        # Volatility-targeted risk sizing capped by max notional fraction
-        risk_dollars = equity * self.config.risk_per_trade_pct * max(0.1, min(1.0, decision.size_scale))
-        qty_by_risk = risk_dollars / max(stop_dist, 1e-9)
-        max_notional = equity * self.config.max_position_notional_pct
-        qty_by_notional = max_notional / max(snap.close, 1e-9)
-        raw_qty = min(qty_by_risk, qty_by_notional)
+        quantity = risk_sized_quantity(
+            equity=equity,
+            price=snap.close,
+            stop_distance=bracket.stop_distance,
+            risk_pct=self.config.risk_per_trade_pct,
+            size_scale=decision.size_scale,
+            max_notional=equity * self.config.max_position_notional_pct,
+        )
 
         # Respect instrument minimum quantity & precision
         min_qty = float(self.instrument.min_quantity) if self.instrument.min_quantity is not None else 1.0
-        if raw_qty < min_qty:
+        if quantity < min_qty:
             self.blocked_signals_count += 1
             return
-
-        qty = self.instrument.make_qty(raw_qty)
+        qty = self.instrument.make_qty(quantity)
         if float(qty) <= 0:
             return
 
         side = OrderSide.BUY if decision.direction == 1 else OrderSide.SELL
-        self._pending_stop_dist = stop_dist
-        self._pending_tp_dist = tp_dist
-        self._initial_risk_per_unit = stop_dist
-
+        self._pending_bracket = bracket
         if self.config.use_maker_entries:
-            # Passive Post-Only Limit anchored strictly on the maker side of touch
-            # Avoids crossing spread and qualifies for maker fee schedule
-            offset_mult = self.config.maker_offset_bps / 10_000.0
-            if side == OrderSide.BUY:
-                ref_px = self._last_bid if (self._last_bid and self._last_bid > 0) else snap.close
-                limit_px = ref_px * (1.0 - offset_mult)
-                self._stop_price = limit_px - stop_dist
-                self._take_profit_price = limit_px + tp_dist
-            else:
-                ref_px = self._last_ask if (self._last_ask and self._last_ask > 0) else snap.close
-                limit_px = ref_px * (1.0 + offset_mult)
-                self._stop_price = limit_px + stop_dist
-                self._take_profit_price = limit_px - tp_dist
-
-            price_obj = self.instrument.make_price(limit_px)
-            order = self.order_factory.limit(
-                instrument_id=self.instrument_id,
-                order_side=side,
-                quantity=qty,
-                price=price_obj,
-                time_in_force=TimeInForce.GTC,
-                post_only=True,
-            )
-            self._pending_entry_order_id = order.client_order_id
-            self._pending_entry_bars = 0
-            self._pending_entry_side = side
-            self._pending_entry_qty = qty
-            self.submit_order(order)
+            self._submit_maker_entry(side, qty, snap.close)
         else:
-            order = self.order_factory.market(
+            self._submit_market(side, qty)
+
+    def _submit_market(self, side: OrderSide, qty: Quantity) -> None:
+        self.submit_order(
+            self.order_factory.market(
                 instrument_id=self.instrument_id,
                 order_side=side,
                 quantity=qty,
                 time_in_force=TimeInForce.GTC,
             )
-            if decision.direction == 1:
-                self._stop_price = snap.close - stop_dist
-                self._take_profit_price = snap.close + tp_dist
-            else:
-                self._stop_price = snap.close + stop_dist
-                self._take_profit_price = snap.close - tp_dist
-            self.submit_order(order)
+        )
 
-    def _manage_pending_maker_order(self, snap: FeatureSnapshot) -> None:
+    def _submit_maker_entry(self, side: OrderSide, qty: Quantity, close: float) -> None:
+        """Rest a post-only order on the passive side of the touch to earn maker fees."""
+        offset = self.config.maker_offset_bps / 10_000.0
+        if side == OrderSide.BUY:
+            limit_px = (self._last_bid or close) * (1.0 - offset)
+        else:
+            limit_px = (self._last_ask or close) * (1.0 + offset)
+        order = self.order_factory.limit(
+            instrument_id=self.instrument_id,
+            order_side=side,
+            quantity=qty,
+            price=self.instrument.make_price(limit_px),
+            time_in_force=TimeInForce.GTC,
+            post_only=True,
+        )
+        self._pending_entry_order_id = order.client_order_id
+        self._pending_entry_bars = 0
+        self.submit_order(order)
+
+    def _clear_pending_entry(self) -> None:
+        self._pending_entry_order_id = None
+        self._pending_entry_bars = 0
+
+    def _flow_is_against(self, side: OrderSide) -> bool:
+        flow = self.ofi_tracker.last_state
+        if flow is None or not flow.is_toxic:
+            return False
+        return flow.ofi_zscore < -2.5 if side == OrderSide.BUY else flow.ofi_zscore > 2.5
+
+    def _manage_pending_maker_order(self) -> None:
         """Cancel stale unfilled passive limit orders to avoid adverse selection."""
         if self._pending_entry_order_id is None:
             return
         order = self.cache.order(self._pending_entry_order_id)
         if order is None or order.is_closed:
-            self._pending_entry_order_id = None
-            self._pending_entry_bars = 0
-            self._pending_entry_side = None
-            self._pending_entry_qty = None
+            self._clear_pending_entry()
             return
 
         self._pending_entry_bars += 1
-        # Cancel immediately if kill-switch active, toxic adverse flow against us, or TTL expired
-        ofi_state = self.ofi_tracker.last_state
-        toxic_against = False
-        if ofi_state is not None and ofi_state.is_toxic:
-            if self._pending_entry_side == OrderSide.BUY and ofi_state.ofi_zscore < -2.5:
-                toxic_against = True
-            elif self._pending_entry_side == OrderSide.SELL and ofi_state.ofi_zscore > 2.5:
-                toxic_against = True
-
-        if self._kill_switch_active or toxic_against or self._pending_entry_bars >= self.config.maker_timeout_bars:
-            side = self._pending_entry_side
-            qty = self._pending_entry_qty
-            self.cancel_order(order)
-            self.cancelled_stale_maker_orders += 1
-            self._pending_entry_order_id = None
-            self._pending_entry_bars = 0
-            self._pending_entry_side = None
-            self._pending_entry_qty = None
-
-            if (
-                self.config.maker_fallback_to_market
-                and not self._kill_switch_active
-                and not toxic_against
-                and side is not None
-                and qty is not None
-            ):
-                mkt = self.order_factory.market(
-                    instrument_id=self.instrument_id,
-                    order_side=side,
-                    quantity=qty,
-                    time_in_force=TimeInForce.GTC,
-                )
-                self.submit_order(mkt)
-
-    def _sync_and_manage_position(self, snap: FeatureSnapshot) -> None:
-        if self._active_side is None:
+        toxic = self._flow_is_against(order.side)
+        expired = self._pending_entry_bars >= self.config.maker_timeout_bars
+        if not (self._kill_switch_active or toxic or expired):
             return
 
-        open_positions = self.cache.positions_open(instrument_id=self.instrument_id)
-        if not open_positions:
-            self._active_side = None
+        side, remaining = order.side, order.leaves_qty
+        self.cancel_order(order)
+        self.cancelled_stale_maker_orders += 1
+        self._clear_pending_entry()
+        if self.config.maker_fallback_to_market and not self._kill_switch_active and not toxic:
+            self._submit_market(side, remaining)
+
+    def _manage_position(self, snap: FeatureSnapshot) -> None:
+        if self._position is None:
+            return
+        if not self.cache.positions_open(instrument_id=self.instrument_id):
+            self._position = None
             return
 
-        self._bars_in_position += 1
-        atr = max(snap.atr_14, snap.close * 0.001)
-        should_close = False
-
-        if self._active_side == PositionSide.LONG:
-            self._peak_price = max(self._peak_price, snap.high)
-
-            # Check conservative stop first, then target
-            if snap.low <= self._stop_price or snap.close <= self._stop_price:
-                should_close = True
-            elif snap.high >= self._take_profit_price or snap.close >= self._take_profit_price:
-                should_close = True
-            elif self.config.enable_trailing_stop and self._initial_risk_per_unit > 0:
-                r_mult = (self._peak_price - self._entry_price) / self._initial_risk_per_unit
-                if r_mult >= self.config.breakeven_trigger_r:
-                    self._trailing_active = True
-                    # Move at least to breakeven + fees, or ATR trail behind peak
-                    be_stop = self._entry_price * (1.0 + self.config.estimated_round_trip_cost_bps / 10_000.0)
-                    trail_stop = self._peak_price - atr * self.config.trailing_atr_mult
-                    self._stop_price = max(self._stop_price, be_stop, trail_stop)
-
-        elif self._active_side == PositionSide.SHORT:
-            self._trough_price = min(self._trough_price, snap.low) if self._trough_price > 0 else snap.low
-
-            if snap.high >= self._stop_price or snap.close >= self._stop_price:
-                should_close = True
-            elif snap.low <= self._take_profit_price or snap.close <= self._take_profit_price:
-                should_close = True
-            elif self.config.enable_trailing_stop and self._initial_risk_per_unit > 0:
-                r_mult = (self._entry_price - self._trough_price) / self._initial_risk_per_unit
-                if r_mult >= self.config.breakeven_trigger_r:
-                    self._trailing_active = True
-                    be_stop = self._entry_price * (1.0 - self.config.estimated_round_trip_cost_bps / 10_000.0)
-                    trail_stop = self._trough_price + atr * self.config.trailing_atr_mult
-                    self._stop_price = min(self._stop_price, be_stop, trail_stop)
-
-        # Time stop to prevent dead capital sitting sideways
-        if self._bars_in_position >= self.config.max_holding_bars:
-            should_close = True
-
-        if should_close:
+        exit_reason = self._position.advance(
+            high=snap.high,
+            low=snap.low,
+            close=snap.close,
+            atr=snap.atr_14,
+            policy=self._exit_policy,
+            round_trip_bps=self.config.estimated_round_trip_cost_bps,
+        )
+        if exit_reason is not None:
+            # A partly filled entry must not keep buying into a position being closed.
+            self.cancel_all_orders(self.instrument_id)
             self.close_all_positions(self.instrument_id)
 
     def _build_telemetry_event(
@@ -564,11 +513,7 @@ class InstitutionalStrategyBase(Strategy):
         equity: float,
         decision: SignalDecision,
     ) -> TelemetryEvent:
-        dd_pct = (
-            (self._peak_equity - equity) / max(self._peak_equity, 1e-9)
-            if self._peak_equity > 0
-            else 0.0
-        )
+        dd_pct = self._equity_monitor.drawdown(equity)
         open_positions = self.cache.positions_open(instrument_id=self.instrument_id)
         pos_side = "FLAT"
         pos_qty = 0.0
