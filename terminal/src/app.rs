@@ -16,6 +16,9 @@ use crate::{
     prompt::Prompt,
 };
 
+const DEFAULT_ORDER_USD: u32 = 2_000;
+const ORDER_USD_RANGE: std::ops::RangeInclusive<u32> = 10..=50_000;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum View {
     #[default]
@@ -107,6 +110,8 @@ pub struct App {
     persist_preferences: bool,
     pub trade_enabled: bool,
     pub alpaca_paper: bool,
+    /// Dollar size of the next Alpaca paper order
+    pub order_usd: u32,
     pub theme: ThemeKind,
     pub view: View,
     pub key: ChartKey,
@@ -165,6 +170,7 @@ impl App {
             persist_preferences: false,
             trade_enabled: false,
             alpaca_paper: false,
+            order_usd: DEFAULT_ORDER_USD,
             theme: ThemeKind::Noir,
             view,
             key,
@@ -964,6 +970,16 @@ impl App {
         }
     }
 
+    /// A new position on the selected execution target.
+    fn open_action(&self, symbol: String, side: &'static str) -> TradeAction {
+        TradeAction::Open {
+            market: self.key.market,
+            symbol,
+            side,
+            alpaca_usd: self.alpaca_paper.then_some(self.order_usd),
+        }
+    }
+
     fn queue_trade_confirmation(&mut self, action: TradeAction) -> Result<(), String> {
         if !self.trade_enabled {
             return Err(
@@ -1192,6 +1208,18 @@ impl App {
                     }
                 );
             }
+            ["size", amount] => {
+                if !self.trade_enabled {
+                    return Err("Read-only terminal · pass --trade to set an order size".into());
+                }
+                self.order_usd = amount
+                    .trim_start_matches('$')
+                    .parse()
+                    .ok()
+                    .filter(|usd| ORDER_USD_RANGE.contains(usd))
+                    .ok_or("Use size USD, a whole amount from 10 to 50000")?;
+                self.notice = format!("Alpaca paper order size · ${}", self.order_usd);
+            }
             [market @ ("stocks" | "crypto"), args @ ..] if args.len() <= 1 => {
                 let market = if *market == "crypto" {
                     Market::Crypto
@@ -1258,18 +1286,8 @@ impl App {
                     self.key.symbol.clone()
                 };
                 let action = match *cmd {
-                    "buy" => TradeAction::Open {
-                        market: self.key.market,
-                        symbol: sym,
-                        side: "LONG",
-                        alpaca_paper: self.alpaca_paper,
-                    },
-                    "sell" | "short" => TradeAction::Open {
-                        market: self.key.market,
-                        symbol: sym,
-                        side: "SHORT",
-                        alpaca_paper: self.alpaca_paper,
-                    },
+                    "buy" => self.open_action(sym, "LONG"),
+                    "sell" | "short" => self.open_action(sym, "SHORT"),
                     "close" | "flatten" => TradeAction::Close {
                         market: self.key.market,
                         symbol: sym,
@@ -1697,20 +1715,12 @@ impl App {
                 );
             }
             Char('b') => {
-                self.queue_trade_confirmation(TradeAction::Open {
-                    market: self.key.market,
-                    symbol: self.key.symbol.clone(),
-                    side: "LONG",
-                    alpaca_paper: self.alpaca_paper,
-                })?;
+                let action = self.open_action(self.key.symbol.clone(), "LONG");
+                self.queue_trade_confirmation(action)?;
             }
             Char('s') => {
-                self.queue_trade_confirmation(TradeAction::Open {
-                    market: self.key.market,
-                    symbol: self.key.symbol.clone(),
-                    side: "SHORT",
-                    alpaca_paper: self.alpaca_paper,
-                })?;
+                let action = self.open_action(self.key.symbol.clone(), "SHORT");
+                self.queue_trade_confirmation(action)?;
             }
             Char('x') => {
                 self.queue_trade_confirmation(TradeAction::Close {

@@ -574,7 +574,7 @@ pub(super) fn backtest(f: &mut Frame, p: Palette, a: Rect, app: &App) {
                     idx + 1,
                     fold.oos_return_pct,
                     fold.oos_sharpe,
-                    fold.val_rank_ic.unwrap_or(0.0)
+                    fold.oos_rank_ic.unwrap_or(0.0)
                 )
                 .fg(p.text),
             );

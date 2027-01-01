@@ -677,31 +677,30 @@ fn overlay(f: &mut Frame, p: Palette, app: &App, layer: &Overlay) {
             );
         }
         Overlay::ConfirmTrade(action) => {
-            let (headline, detail, target) = match action {
+            let (headline, detail, target): (String, String, String) = match action {
                 TradeAction::Automation { market, change } => (
                     change.to_string().to_uppercase(),
                     format!("LOCAL SIM · all {} symbols", market.name().to_uppercase()),
                     if matches!(change, PaperChange::Entries(false)) {
-                        "Open positions keep their protective exits"
+                        "Open positions keep their protective exits".into()
                     } else {
-                        "Saved on this server · no broker orders"
+                        "Saved on this server · no broker orders".into()
                     },
                 ),
                 TradeAction::Open {
                     market,
                     symbol,
                     side,
-                    alpaca_paper,
+                    alpaca_usd,
                 } => (
                     format!("SUBMIT {side} MARKET ORDER"),
                     format!(
                         "Market: {}   Symbol: {symbol}",
                         market.name().to_uppercase()
                     ),
-                    if *alpaca_paper {
-                        "Execution target: ALPACA PAPER"
-                    } else {
-                        "Execution target: LOCAL SIMULATOR"
+                    match alpaca_usd {
+                        Some(usd) => format!("Execution target: ALPACA PAPER · ${usd}"),
+                        None => "Execution target: LOCAL SIMULATOR · sized by risk".into(),
                     },
                 ),
                 TradeAction::Close {
@@ -712,9 +711,9 @@ fn overlay(f: &mut Frame, p: Palette, app: &App, layer: &Overlay) {
                     format!("CLOSE OPEN POSITION · {symbol}"),
                     format!("Market: {}", market.name().to_uppercase()),
                     if *alpaca_paper {
-                        "Execution target: ALPACA PAPER"
+                        "Execution target: ALPACA PAPER".into()
                     } else {
-                        "Execution target: LOCAL SIMULATOR"
+                        "Execution target: LOCAL SIMULATOR".into()
                     },
                 ),
                 TradeAction::KillSwitch { market, trigger } => (
@@ -725,9 +724,9 @@ fn overlay(f: &mut Frame, p: Palette, app: &App, layer: &Overlay) {
                     },
                     format!("Market: {}", market.name().to_uppercase()),
                     if *trigger {
-                        "Closes all local positions and halts entries"
+                        "Closes all local positions and halts entries".into()
                     } else {
-                        "Clears halt · local auto entries stay paused"
+                        "Clears halt · local auto entries stay paused".into()
                     },
                 ),
             };
@@ -806,7 +805,7 @@ fn overlay(f: &mut Frame, p: Palette, app: &App, layer: &Overlay) {
                 ),
                 (
                     "E  /exec alpaca",
-                    "Toggle Local Sim vs Alpaca Paper (in --trade mode)",
+                    "Toggle Local Sim vs Alpaca Paper · /size 500 sets its $ size",
                 ),
                 ("q  Ctrl+C", "Quit · QuantiVision (quantivision.ca)"),
             ]

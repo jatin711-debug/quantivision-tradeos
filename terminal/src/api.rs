@@ -5,7 +5,10 @@ use std::{collections::HashMap, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
-use reqwest::{Client, RequestBuilder, Url};
+use reqwest::{
+    Client, RequestBuilder, Url,
+    header::{AUTHORIZATION, HeaderMap, HeaderValue},
+};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::{
@@ -13,7 +16,10 @@ use tokio::{
     task::JoinHandle,
     time::{sleep, timeout},
 };
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Message, client::IntoClientRequest, handshake::client::Request as Handshake},
+};
 
 use crate::model::*;
 
@@ -46,10 +52,12 @@ pub enum Update {
 struct Api {
     http: Client,
     base: Url,
+    /// Sent with every dashboard request and feed. Never sent to Binance.
+    auth: HeaderMap,
 }
 
 impl Api {
-    fn new(server: &str) -> Result<Self> {
+    fn new(server: &str, token: Option<&str>) -> Result<Self> {
         let mut base = Url::parse(server).context("Invalid server URL")?;
         ensure!(
             matches!(base.scheme(), "http" | "https")
@@ -63,12 +71,20 @@ impl Api {
         if !base.path().ends_with('/') {
             base.path_segments_mut().expect("HTTP origin").push("");
         }
+        let mut auth = HeaderMap::new();
+        if let Some(token) = token.map(str::trim).filter(|t| !t.is_empty()) {
+            let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
+                .context("The API token contains characters a header cannot carry")?;
+            value.set_sensitive(true);
+            auth.insert(AUTHORIZATION, value);
+        }
         let http = Client::builder()
+            .default_headers(auth.clone())
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(180))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        Ok(Self { http, base })
+        Ok(Self { http, base, auth })
     }
 
     fn socket_url(&self, market: Market) -> Url {
@@ -83,6 +99,14 @@ impl Api {
         };
         url.set_scheme(protocol).expect("HTTP to WS");
         url
+    }
+
+    fn feed_handshake(&self, market: Market) -> Result<Handshake> {
+        let mut url = self.socket_url(market);
+        url.query_pairs_mut().append_pair("stream", "delta");
+        let mut request = url.as_str().into_client_request()?;
+        request.headers_mut().extend(self.auth.clone());
+        Ok(request)
     }
 
     async fn history(&self, key: ChartKey, refresh: bool) -> Result<History> {
@@ -241,27 +265,27 @@ impl Api {
                 market,
                 symbol,
                 side,
-                alpaca_paper,
+                alpaca_usd,
             } => {
+                let mut body = json!({
+                    "market": market.name(),
+                    "symbol": symbol,
+                    "side": side,
+                    "execution_mode": "local",
+                });
+                let mut target = "Local Sim".to_owned();
+                if let Some(usd) = alpaca_usd {
+                    body["execution_mode"] = json!("alpaca_paper");
+                    body["notional_usd"] = json!(usd);
+                    target = format!("Alpaca Paper · ${usd}");
+                }
                 let request = self
                     .http
                     .post(self.base.join("api/trade/manual")?)
-                    .json(&json!({
-                        "market": market.name(),
-                        "symbol": symbol,
-                        "side": side,
-                        "execution_mode": if alpaca_paper { "alpaca_paper" } else { "local" },
-                    }))
+                    .json(&body)
                     .timeout(Duration::from_secs(20));
                 let _: Value = response(request).await?;
-                Ok(format!(
-                    "Submitted {side} {symbol} ({})",
-                    if alpaca_paper {
-                        "Alpaca Paper"
-                    } else {
-                        "Local Sim"
-                    }
-                ))
+                Ok(format!("Submitted {side} {symbol} ({target})"))
             }
             TradeAction::Close {
                 market,
@@ -430,13 +454,14 @@ impl Api {
     }
 
     async fn stream(&self, market: Market, sender: Sender) {
-        let mut url = self.socket_url(market);
-        url.query_pairs_mut().append_pair("stream", "delta");
         let mut delay = 1;
         loop {
             let result = async {
-                let (mut socket, _) =
-                    timeout(Duration::from_secs(5), connect_async(url.as_str())).await??;
+                let (mut socket, _) = timeout(
+                    Duration::from_secs(5),
+                    connect_async(self.feed_handshake(market)?),
+                )
+                .await??;
                 let mut initialized = false;
                 loop {
                     let msg = timeout(Duration::from_secs(10), socket.next())
@@ -530,10 +555,10 @@ pub struct Network {
 }
 
 impl Network {
-    pub fn new(server: &str) -> Result<Self> {
+    pub fn new(server: &str, token: Option<&str>) -> Result<Self> {
         let (tx, rx) = mpsc::channel(16);
         Ok(Self {
-            api: Api::new(server)?,
+            api: Api::new(server, token)?,
             tx,
             rx,
             tasks: HashMap::new(),
@@ -594,19 +619,74 @@ mod tests {
 
     #[test]
     fn websocket_scheme_and_proxy_path_follow_base_url() {
-        let api = Api::new("https://example.com/terminal").unwrap();
+        let api = Api::new("https://example.com/terminal", None).unwrap();
         assert_eq!(
             api.socket_url(Market::Stocks).as_str(),
             "wss://example.com/terminal/ws/stocks"
         );
-        assert!(Api::new("file:///bad").is_err());
-        assert!(Api::new("https://example.com/?key=test").is_err());
-        assert!(Api::new("https://user:password@example.com/").is_err());
+        assert!(Api::new("file:///bad", None).is_err());
+        assert!(Api::new("https://example.com/?key=test", None).is_err());
+        assert!(Api::new("https://user:password@example.com/", None).is_err());
+    }
+
+    #[test]
+    fn token_goes_to_the_dashboard_feed_and_is_not_printed() {
+        let api = Api::new("http://127.0.0.1:8000", Some(" secret ")).unwrap();
+        let handshake = api.feed_handshake(Market::Crypto).unwrap();
+        assert_eq!(handshake.uri().query(), Some("stream=delta"));
+        assert_eq!(handshake.headers()[AUTHORIZATION], "Bearer secret");
+        assert!(!format!("{:?}", handshake.headers()).contains("secret"));
+        for token in [None, Some(""), Some("  ")] {
+            let api = Api::new("http://127.0.0.1:8000", token).unwrap();
+            assert!(
+                !api.feed_handshake(Market::Crypto)
+                    .unwrap()
+                    .headers()
+                    .contains_key(AUTHORIZATION)
+            );
+        }
+        assert!(Api::new("http://127.0.0.1:8000", Some("line\nbreak")).is_err());
+    }
+
+    #[tokio::test]
+    async fn broker_orders_carry_their_dollar_size_and_the_token() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut received = String::new();
+            let mut buffer = [0; 4096];
+            while !received.ends_with('}') {
+                let n = stream.read(&mut buffer).await.unwrap();
+                received.push_str(std::str::from_utf8(&buffer[..n]).unwrap());
+            }
+            let reply = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
+            stream.write_all(reply.as_bytes()).await.unwrap();
+            received
+        });
+        let api = Api::new(&base, Some("secret")).unwrap();
+        let notice = api
+            .trade(TradeAction::Open {
+                market: Market::Stocks,
+                symbol: "AAPL".into(),
+                side: "LONG",
+                alpaca_usd: Some(750),
+            })
+            .await
+            .unwrap();
+        assert!(notice.contains("$750"));
+        let received = server.await.unwrap();
+        assert!(received.contains("authorization: Bearer secret"));
+        let body: Value = serde_json::from_str(received.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["notional_usd"], 750);
+        assert_eq!(body["execution_mode"], "alpaca_paper");
     }
 
     #[tokio::test]
     async fn delayed_messages_from_replaced_jobs_are_discarded() {
-        let mut network = Network::new("http://localhost").unwrap();
+        let mut network = Network::new("http://localhost", None).unwrap();
         let kind = std::mem::discriminant(&Request::Feed(Market::Crypto));
         network.tasks.insert(kind, (2, tokio::spawn(async {})));
         for (generation, msg) in [(1, "old"), (2, "current")] {
@@ -623,7 +703,7 @@ mod tests {
     async fn websocket_reconnects_after_server_close() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut network =
-            Network::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            Network::new(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
         let server = tokio::spawn(async move {
             for capital in [999.0, 1000.0] {
                 let (stream, _) = listener.accept().await.unwrap();

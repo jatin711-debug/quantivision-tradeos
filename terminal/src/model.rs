@@ -554,6 +554,7 @@ pub struct Automation {
     pub strategy: String,
     pub timeframe: String,
     pub native_timeframe: String,
+    pub max_holding_bars: u32,
     pub risk_pct: f64,
 }
 
@@ -777,8 +778,7 @@ pub struct Fold {
     pub oos_return_pct: f64,
     pub oos_sharpe: f64,
     pub oos_trades: u64,
-    pub val_rank_ic: Option<f64>,
-    pub val_auc: Option<f64>,
+    pub oos_rank_ic: Option<f64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -992,7 +992,9 @@ pub enum TradeAction {
         market: Market,
         symbol: String,
         side: &'static str,
-        alpaca_paper: bool,
+        /// Dollar size on the Alpaca paper account. None trades the local
+        /// simulator, which sizes by risk.
+        alpaca_usd: Option<u32>,
     },
     Close {
         market: Market,

@@ -17,6 +17,8 @@ import time
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
+TARGET = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target")
+TOKEN = "smoke-test-token"
 sys.path.insert(0, str(ROOT))
 
 
@@ -29,6 +31,9 @@ def exercise(directory: Path, *, release: bool) -> None:
         DATABASE_PATH=str(directory / "ledger.db"),
         DATA_CATALOG_PATH=str(directory / "catalog"),
         MODEL_STORE_PATH=str(directory / "models"),
+        LIVE_STATE_PATH=str(directory / "live_risk_state.json"),
+        DASHBOARD_API_TOKEN=TOKEN,
+        DASHBOARD_ALLOWED_ORIGINS="",
         TRADING_MODE="paper",
         ALPACA_PAPER="true",
         BINANCE_TESTNET="true",
@@ -40,10 +45,10 @@ def exercise(directory: Path, *, release: bool) -> None:
         }:
             os.environ[name] = ""
 
-    from dashboard import nautilus_server
+    from dashboard import broker_api, research
     from dashboard.nautilus_server import app, hub
     from nautilus_engine.data.catalog import generate_synthetic_ohlcv
-    from nautilus_engine.live.node import PaperTrade
+    from nautilus_engine.live.paper import PaperTrade
 
     def bars(*, asset_class, symbol, timeframe, allow_synthetic_fallback, **_):
         assert not allow_synthetic_fallback, "The client enabled synthetic fallback"
@@ -59,7 +64,7 @@ def exercise(directory: Path, *, release: bool) -> None:
         return frame.assign(funding_ann_pct=7.5, perp_premium_bps=1.0)
 
     hub.catalog.load_ohlcv = bars
-    nautilus_server.fetch_funding_history = funding
+    research.fetch_funding_history = funding
     for market, symbol, interval in [("crypto", "BTCUSDT", "1m"), ("stocks", "AAPL", "5m")]:
         frame = generate_synthetic_ohlcv(100, 120, interval)
         for ts, bar in frame.iterrows():
@@ -69,7 +74,7 @@ def exercise(directory: Path, *, release: bool) -> None:
     )
     assert not hub.settings.alpaca_api_key
     profile = "release" if release else "debug"
-    binary = ROOT / "target" / profile / ("quantivision.exe" if os.name == "nt" else "quantivision")
+    binary = TARGET / profile / ("quantivision.exe" if os.name == "nt" else "quantivision")
     if not binary.exists():
         raise RuntimeError(f"Build the {profile} terminal first")
 
@@ -87,16 +92,23 @@ def exercise(directory: Path, *, release: bool) -> None:
                     raise RuntimeError("Local fixture server did not start")
                 time.sleep(0.02)
 
-            def check(label: str, args: list[str], *expected: str) -> None:
-                result = subprocess.run(
+            def terminal(args: list[str], token: str = TOKEN) -> subprocess.CompletedProcess:
+                return subprocess.run(
                     [str(binary), "--server", f"http://127.0.0.1:{port}", "--snapshot", *args],
                     capture_output=True, encoding="utf-8", timeout=60,
+                    env={**os.environ, "QV_API_TOKEN": token},
                 )
+
+            def check(label: str, args: list[str], *expected: str) -> None:
+                result = terminal(args)
                 assert result.returncode == 0, result.stderr
                 for token in expected:
                     assert token in result.stdout, f"{label}: missing {token!r}\n{result.stdout}"
                 print(f"Passed {label}")
 
+            refused = terminal([], token="wrong")
+            assert refused.returncode != 0 and "Dashboard unavailable" in refused.stderr, refused
+            print("Passed wrong token refused")
             check("crypto desk", [], "BTCUSDT · 15m", "15:34", "SHORT", "LOCAL SIM", "Old bar", "OLD · 1m feed")
             check("paper automation", ["--view", "automation"], "LOCAL SIM", "PAUSED", "ADAPTIVE",
                   "1m", "LAST CHECK", "DECISION HISTORY", "100 bars")
@@ -125,8 +137,8 @@ def exercise(directory: Path, *, release: bool) -> None:
                   "carry_trend", "Final equity", "Bars processed", "500")
             check("walk-forward backtest", ["--view", "backtest", "--command", "backtest eth 90d ml"],
                   "ETHUSDT", "Mean AUC", "OUT-OF-SAMPLE", "Fold 3")
-            check("Alpaca disabled", ["--view", "alpaca"], "Broker disconnected", "credentials not configured")
-            with patch.object(nautilus_server, "AlpacaBrokerClient") as broker:
+            check("Alpaca disabled", ["--view", "alpaca"], "Broker disconnected", "credentials are not configured")
+            with patch.object(broker_api, "AlpacaBrokerClient") as broker:
                 account = broker.return_value
                 account.is_configured = True
                 account.get_account.return_value = dict(
@@ -160,5 +172,10 @@ if __name__ == "__main__":
         patch("dotenv.load_dotenv", return_value=False),
         patch("requests.sessions.Session.request", side_effect=AssertionError("External request")),
     ):
-        sys.modules.update(chronos=None, timesfm=None, timesfm3=None, torch=None, yfinance=None)
+        sys.modules.update(yfinance=None)
+        from nautilus_engine.ml import foundation_models
+
+        # Hide the GPU models from our own detection only. Blanking torch in
+        # sys.modules breaks scipy, which looks it up there.
+        foundation_models._has_module = lambda name: False
         exercise(Path(temp), release=args.release)

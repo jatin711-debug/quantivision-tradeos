@@ -1179,3 +1179,47 @@ fn markets_sorting_and_mouse_navigation_work() {
     );
     assert_eq!(app.zoom, 1);
 }
+
+#[test]
+fn alpaca_orders_show_and_carry_an_explicit_dollar_size() {
+    let mut app = App::new(key(), View::Desk, false);
+    app.requests.clear();
+    assert!(app.execute("size 500").unwrap_err().contains("Read-only"));
+    app.trade_enabled = true;
+
+    enter(&mut app, "buy");
+    assert!(
+        snapshot(&app, 100, 26)
+            .unwrap()
+            .contains("LOCAL SIMULATOR · sized by risk")
+    );
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(
+        app.requests.pop(),
+        Some(Request::Trade(TradeAction::Open {
+            alpaca_usd: None,
+            ..
+        }))
+    ));
+
+    app.execute("exec alpaca").unwrap();
+    for bad in ["size 9", "size 50001", "size 12.5", "size -40", "size abc"] {
+        assert!(app.execute(bad).is_err(), "{bad}");
+    }
+    app.execute("size $750").unwrap();
+    press(&mut app, KeyCode::Char('b'));
+    assert!(
+        snapshot(&app, 100, 26)
+            .unwrap()
+            .contains("ALPACA PAPER · $750")
+    );
+    press(&mut app, KeyCode::Char('y'));
+    assert!(matches!(
+        app.requests.pop(),
+        Some(Request::Trade(TradeAction::Open {
+            alpaca_usd: Some(750),
+            side: "LONG",
+            ..
+        }))
+    ));
+}
