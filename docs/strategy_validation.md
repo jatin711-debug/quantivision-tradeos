@@ -160,10 +160,15 @@ All of them fail. The two larger networks got 5 random starts instead of the pla
 |---|---|---|---|---|
 | TimesFM 3.0 | ETFs | 50.6% | 55.9% | 2% worse |
 | TimesFM 3.0 | Coins | 46.0% | 47.2% | 4% worse |
+| Chronos-3 small | ETFs | 52.6% | 55.9% | the same |
+| Chronos-3 small | Coins | 42.9% | 47.2% | 3% worse |
 
-- **Don't trade on the forecast's direction.** Its price range is also 1 to 3% less accurate than a simple range based on recent volatility, like the one the app uses when no model is installed.
-- **Still to come:** Chronos-3, which is being retested.
+- **Don't trade on the forecast's direction.** Neither model beats always guessing "up".
+- **The price range is no better either.** It is within 3% of the accuracy of a simple range based on recent volatility, like the one the app uses when no model is installed.
+- **Turn off `cross_learning` when testing Chronos-3.** By default it shares information between the series in a batch. Our first run put overlapping periods in one batch, and it copied the answers: 90% of directions right. The app sends one symbol at a time, so it is not affected.
+- Chronos-3 was tested in its small size (156M). The app picks a size by hardware.
 - **Licence:** TimesFM 3.0's weights are for non-commercial use only.
+
 ## What changed in the engine
 
 - **Backtests now pay and collect funding on perpetual futures.** They ignored it before. On daily BTC it cost seven times the commissions.
