@@ -71,7 +71,7 @@ Press `/` to enter commands such as `stocks NVDA`, `tf 1h 30d` or `fc ensemble`.
 | Pillar | Capabilities |
 |---|---|
 | **Zero Training–Serving Skew** | Offline ML training, deterministic Nautilus backtests, and live dashboard feeds all execute sequentially through the exact same compiled [`StreamingFeatureEngine`](nautilus_engine/features/streaming.py). |
-| **Multi-Asset Data & Execution** | **Crypto**: Free Binance Vision public streams + Hyperliquid/OKX/Gate perpetual funding + signed Binance Post-Only Maker (`GTX`/`LIMIT_MAKER`). **US Equities & 24/7 Crypto**: Alpaca Paper/Live REST with 50 bps pre-market spread collar, fractional orders, and Emergency Flatten. |
+| **Multi-Asset Data & Execution** | **Crypto**: Free Binance Vision public streams + Binance/Hyperliquid/OKX/Gate perpetual funding, charged in backtests + signed Binance Post-Only Maker (`GTX`/`LIMIT_MAKER`). **US Equities & 24/7 Crypto**: Alpaca Paper/Live REST with 50 bps pre-market spread collar, fractional orders, and Emergency Flatten. |
 | **50 Causal $O(1)$ Indicators** | 32 compiled technical & Order Flow Imbalance (`OFI` / Stoikov microprice) indicators + 18 zero-repainting price-action metrics (**SMC `BOS`/`CHoCH` & sweeps**, **Fair Value Gaps**, **Volatility Squeeze**, **60-bar Volume Profile `POC`/`VAH`/`VAL`**). |
 | **Leak-Free ML Alpha** | Triple-barrier `PurgedAlphaEnsemble` (LightGBM + XGBoost) and multi-asset `PurgedCrossSectionalRanker` evaluated strictly out-of-sample on Spearman Rank IC, ICIR, and top-minus-bottom spreads. |
 | **Local CUDA Foundation Models** | **Amazon Chronos-3 Base (`473M`)** + **Google TimesFM 3.0 (`330M`)** kept hot in VRAM together (`~2.2 GB` on 4 GB+ NVIDIA GPUs) with startup pre-warming, non-crossing `q10–q90` probability cones, keyword-based event notes, and inverse-uncertainty sizing. TimesFM 3.0 weights are for non-commercial use only. |
@@ -86,7 +86,7 @@ Press `/` to enter commands such as `stocks NVDA`, `tf 1h 30d` or `fc ensemble`.
 flowchart LR
     subgraph Data["Market & Alt Data"]
         BV["Binance Vision WS/REST\n(Free Crypto)"]
-        HD["Hyperliquid / OKX / Gate\n(Funding & Basis)"]
+        HD["Binance archive / Hyperliquid / OKX / Gate\n(Funding & Basis)"]
         AL["Alpaca IEX / Yahoo\n(US Equities + 24/7 Crypto)"]
         PQ[("Parquet Catalog\ndata_catalog/")]
     end
@@ -225,7 +225,15 @@ The web dashboard asks for the token when it needs one. The Rust client reads `Q
 
 ### 4. Run Backtests or Dry-Run Rebalances via CLI
 
+Most strategies do not survive their trading costs, including several in this repository. Read [which ones were tested and how they did](docs/strategy_validation.md) before choosing one.
+
 ```bash
+# Diversified daily book of ETFs, BTC and ETH, next to the same assets held untimed
+python3 nautilus_cli.py book
+
+# Preview its orders for an Alpaca account (dry-run by default; pass --execute to submit)
+python3 nautilus_cli.py live-book --mode timed
+
 # Multi-asset US Equities Purged ML Walk-Forward Portfolio (11 tickers, monthly rebalance)
 python3 nautilus_cli.py portfolio --asset equities \
   --symbols AAPL MSFT NVDA AMZN GOOGL META AMD JPM V SPY QQQ \
@@ -242,14 +250,14 @@ python3 nautilus_cli.py live-alpaca --symbols AAPL MSFT NVDA AMZN GOOGL META AMD
 
 ### How live rebalances protect the account
 
-`live-alpaca`, `live-binance-portfolio` and `POST /api/live/rebalance` share one reconciler:
+`live-alpaca`, `live-book`, `live-binance-portfolio` and `POST /api/live/rebalance` share one reconciler:
 
 - **Nothing is sent without `--execute`**, and a real-money account also needs `TRADING_MODE=live`.
 - **Bad data stops the run.** If any symbol is missing, stale, simulated or on a different bar than the rest, no order is sent. A data outage is never read as "sell it".
 - **Old orders go first.** Resting orders in the managed symbols are cancelled, and the run waits for confirmation, before positions are read.
 - **Other holdings are left alone** unless you pass `--liquidate-unlisted`.
 - **Losses are remembered.** Equity peaks and daily baselines are kept in `LIVE_STATE_PATH`. A drawdown breach blocks new rebalances until you review it and run `live-risk --reset ACCOUNT`.
-- Position and exposure caps, order-rate limits and the exchange's own price and size rules apply to every order.
+- Position and exposure caps (for `live-book` the position cap covers coins only), order-rate limits and the exchange's own price and size rules apply to every order.
 
 ---
 
@@ -297,6 +305,7 @@ Implemented via Lightweight Charts v5 `ISeriesPrimitive` Canvas2D rendering ([`d
 | Strategy | Module | Core Alpha & Execution |
 |---|---|---|
 | **`AdaptiveRegimeStrategy`** | [`adaptive_regime_strategy.py`](nautilus_engine/strategies/adaptive_regime_strategy.py) | EMA-200 macro filter + causal regime-conditioned trend vs. mean-reversion vs. high-volatility logic with ATR trailing stops |
+| **Diversified daily book** | [`book/`](nautilus_engine/book) | Ten ETFs, BTC and ETH, decided once a day. The timed version is always shown next to the same assets untimed. [Results and limits](docs/strategy_validation.md) |
 | **`CryptoCarryTrendStrategy`** | [`crypto_alpha_strategy.py`](nautilus_engine/strategies/crypto_alpha_strategy.py) | Maker-First Post-Only limit entries + perpetual funding crowding filter + OFI toxic-flow guard |
 | **`MLAlphaStrategy`** | [`ml_alpha_strategy.py`](nautilus_engine/strategies/ml_alpha_strategy.py) | Real-time bar inference on triple-barrier `PurgedAlphaEnsemble` (LightGBM + XGBoost) |
 | **`CrossSectionalAlphaStrategy`** | [`cross_sectional_portfolio.py`](nautilus_engine/strategies/cross_sectional_portfolio.py) | Multi-asset basket in one Nautilus `BacktestEngine`: skip-window momentum, optional `PurgedCrossSectionalRanker` blend, volatility targeting, risk parity, and graduated DD de-risking |
@@ -337,13 +346,17 @@ Copy [`.env.example`](.env.example) to `.env`. Never commit `.env` or API secret
 
 | Subcommand | Description | Key Flags |
 |---|---|---|
-| `backtest` | Single-asset deterministic NautilusTrader backtest | `--asset {crypto,equities}`, `--symbol`, `--timeframe`, `--strategy {adaptive,carry_trend,ml_walkforward}`, `--capital`, `--bars`, `--days`, `--folds`, `--maker`/`--no-maker` (default: only `carry_trend` enters passively), `--spot-fees`, `--long-only`, `--refresh`, `--allow-synthetic`, `--json-out` |
+| `book` | Backtest the diversified daily book against the same assets untimed and SPY | `--start`, `--cost-multiplier`, `--trials`, `--refresh`, `--json-out` |
+| `live-book` | Reconcile the book on Alpaca (dry-run default) | `--mode {timed,passive}` (required), `--equity` (dry runs), `--execute` |
+| `backtest` | Single-asset deterministic NautilusTrader backtest | `--asset {crypto,equities}`, `--symbol`, `--timeframe`, `--strategy {adaptive,carry_trend,ml_walkforward}`, `--capital`, `--bars`, `--days`, `--folds`, `--maker`/`--no-maker` (default: only `carry_trend` enters passively), `--spot-fees`, `--long-only`, `--trials`, `--refresh`, `--allow-synthetic`, `--json-out` |
 | `portfolio` | Multi-asset cross-sectional portfolio backtest | `--asset`, `--symbols ...`, `--timeframe`, `--top-k`, `--bottom-k`, `--rebalance-bars`, `--use-ml`, `--walk-forward`, `--ml-weight`, `--folds`, `--maker`, `--long-only`, `--json-out` |
 | `multi` | Benchmark multiple symbols independently | `--asset`, `--symbols ...`, `--strategy {adaptive,carry_trend}`, `--timeframe`, `--maker`/`--no-maker` |
 | `live-binance` | Launch native NautilusTrader Binance `TradingNode` | `--symbols ...`, `--timeframe`, `--mainnet`, `--spot` |
 | `live-alpaca` | Reconcile US Equities portfolio on Alpaca (dry-run default) | `--symbols ...`, `--timeframe`, `--top-k`, `--no-ml`, `--market-orders`, `--liquidate-unlisted`, `--execute` |
 | `live-binance-portfolio` | Reconcile Crypto portfolio on Binance (Maker-First) | `--symbols ...`, `--timeframe`, `--top-k`, `--bottom-k`, `--long-only`, `--no-ml`, `--market-orders`, `--mainnet`, `--spot`, `--liquidate-unlisted`, `--execute` |
 | `live-risk` | Show live drawdown baselines, or resume a halted account | `--reset ACCOUNT` (for example `alpaca:paper`) |
+
+Bars default to one day. Crypto backtests trade perpetual futures and include their funding, unless you pass `--spot-fees`. `--trials N` raises the bar for the Sharpe ratio after trying N variants.
 
 </details>
 
@@ -404,6 +417,7 @@ quantivision-tradeos/
 │   │   ├── sizing.py, costs.py          # Position size and round-trip cost gate
 │   │   ├── risk.py                      # Drawdown and daily-loss breakers
 │   │   └── allocation.py                # Factor scores to portfolio weights
+│   ├── book/                            # Diversified daily book: rules, weights, simulator
 │   ├── strategies/                      # Adaptive, Carry+Trend, ML Alpha & CS Portfolio
 │   ├── backtest/                        # Engine setup, runners and performance metrics
 │   └── live/                            # See the module list in live/__init__.py
@@ -418,6 +432,7 @@ quantivision-tradeos/
 │   ├── security.py                      # Token, origin and loopback checks
 │   ├── database.py                      # SQLite persistence layer
 │   └── frontend/                        # QuantiVision React + Vite + Lightweight Charts UI
+├── docs/                                # Strategy validation results and research
 └── tests/                               # Offline test suite, one module per subject
 ```
 
@@ -450,7 +465,7 @@ python3 -m pytest
 ruff check .
 ```
 
-The suite covers fills and costs, walk-forward ML, signals, live order safety, broker clients, API access control, persistence, market data and forecasts.
+The suite covers fills, costs and funding, the daily book, walk-forward ML, signals, live order safety, broker clients, API access control, persistence, market data and forecasts.
 
 Test and build the web dashboard from `dashboard/frontend`.
 
