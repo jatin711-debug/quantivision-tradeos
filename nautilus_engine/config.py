@@ -11,7 +11,7 @@ import os
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import List, Optional
 
 from dotenv import load_dotenv
 
@@ -45,6 +45,17 @@ class RiskGuardrailConfig:
     max_consecutive_losses: int = 4           # Pause strategy after N consecutive losses
     min_reward_to_cost_ratio: float = 2.5     # Expected TP gain must exceed >= 2.5x round-trip cost
 
+    @classmethod
+    def from_env(cls) -> "RiskGuardrailConfig":
+        """Limits from the environment (.env), falling back to the defaults above."""
+        return cls(
+            max_daily_loss_pct=float(os.getenv("MAX_DAILY_LOSS_PCT", cls.max_daily_loss_pct)),
+            max_drawdown_pct=float(os.getenv("MAX_DRAWDOWN_PCT", cls.max_drawdown_pct)),
+            max_position_notional_pct=float(os.getenv("MAX_POSITION_NOTIONAL_PCT", cls.max_position_notional_pct)),
+            max_total_exposure_pct=float(os.getenv("MAX_TOTAL_EXPOSURE_PCT", cls.max_total_exposure_pct)),
+            max_orders_per_minute=int(os.getenv("MAX_ORDERS_PER_MINUTE", cls.max_orders_per_minute)),
+        )
+
 
 @dataclass(frozen=True)
 class ExecutionCostProfile:
@@ -58,6 +69,11 @@ class ExecutionCostProfile:
     base_latency_nanos: int = 25_000_000      # 25 ms one-way retail network latency
     insert_latency_nanos: int = 5_000_000     # 5 ms matching engine insert
     cancel_latency_nanos: int = 5_000_000     # 5 ms cancel
+
+    @property
+    def order_arrival_nanos(self) -> int:
+        """Delay between submitting an order and the venue acting on it."""
+        return self.base_latency_nanos + self.insert_latency_nanos
 
 
 # Institutional realistic defaults per asset class
@@ -89,18 +105,23 @@ class BacktestSettings:
 
     initial_capital: float = 100_000.0
     asset_class: AssetClassType = AssetClassType.CRYPTO
-    venue_name: str = "BINANCE"
     bar_timeframe: str = "15m"                # e.g. '1m', '5m', '15m', '1h', '1d'
     use_futures_fees: bool = True             # Crypto perps/futures have 5x lower fees than spot
     allow_shorting: bool = True
     use_maker_entries: bool = False           # Market/IOC by default for conservative backtest fills
     cost_profile: Optional[ExecutionCostProfile] = None
-    risk: RiskGuardrailConfig = field(default_factory=RiskGuardrailConfig)
+    trials: int = 1                           # Variants tried so far. Raises the bar for the Sharpe ratio
+    # Backtests obey the same configured limits as paper and live trading.
+    risk: RiskGuardrailConfig = field(default_factory=lambda: get_settings().risk)
 
-    def resolved_cost_profile(self) -> ExecutionCostProfile:
+    def trades_perpetuals(self, asset_class: Optional[AssetClassType] = None) -> bool:
+        """Perpetual futures pay or receive funding. Spot and equities do not."""
+        return (asset_class or self.asset_class) == AssetClassType.CRYPTO and self.use_futures_fees
+
+    def resolved_cost_profile(self, asset_class: Optional[AssetClassType] = None) -> ExecutionCostProfile:
         if self.cost_profile is not None:
             return self.cost_profile
-        if self.asset_class == AssetClassType.EQUITIES:
+        if (asset_class or self.asset_class) == AssetClassType.EQUITIES:
             return US_EQUITIES_COSTS
         return CRYPTO_FUTURES_COSTS if self.use_futures_fees else CRYPTO_SPOT_COSTS
 
@@ -121,6 +142,22 @@ class EngineSettings:
     database_path: Path = field(
         default_factory=lambda: Path(os.getenv("DATABASE_PATH", "./nautilus_trading.db"))
     )
+    # Equity peaks and daily baselines of live broker accounts
+    live_state_path: Path = field(
+        default_factory=lambda: Path(os.getenv("LIVE_STATE_PATH", "./live_risk_state.json"))
+    )
+    # Cash, positions and daily results of the crypto pair's paper account
+    paper_pair_path: Path = field(
+        default_factory=lambda: Path(os.getenv("PAPER_PAIR_PATH", "./paper_pair_account.json"))
+    )
+
+    # Dashboard API access, see dashboard/security.py
+    dashboard_api_token: str = field(default_factory=lambda: os.getenv("DASHBOARD_API_TOKEN", "").strip())
+    dashboard_allowed_origins: str = field(
+        default_factory=lambda: os.getenv("DASHBOARD_ALLOWED_ORIGINS", "")
+    )
+    dashboard_host: str = field(default_factory=lambda: os.getenv("HOST", "") or "127.0.0.1")
+    dashboard_port: int = field(default_factory=lambda: int(os.getenv("PORT", "") or 8000))
 
     # Venue API credentials (optional for paper / public data)
     binance_api_key: str = field(default_factory=lambda: os.getenv("BINANCE_API_KEY", ""))
@@ -155,14 +192,15 @@ class EngineSettings:
         default_factory=lambda: ["AAPL", "NVDA", "MSFT", "SPY", "TSLA"]
     )
 
-    risk: RiskGuardrailConfig = field(
-        default_factory=lambda: RiskGuardrailConfig(
-            max_daily_loss_pct=float(os.getenv("MAX_DAILY_LOSS_PCT", "0.03")),
-            max_drawdown_pct=float(os.getenv("MAX_DRAWDOWN_PCT", "0.10")),
-            max_position_notional_pct=float(os.getenv("MAX_POSITION_NOTIONAL_PCT", "0.20")),
-            max_total_exposure_pct=float(os.getenv("MAX_TOTAL_EXPOSURE_PCT", "1.00")),
-        )
-    )
+    risk: RiskGuardrailConfig = field(default_factory=RiskGuardrailConfig.from_env)
+
+    def require_live_mode(self, venue: str) -> None:
+        """Real-money venues need an explicit TRADING_MODE=live on top of their own flag."""
+        if self.trading_mode is not TradingMode.LIVE:
+            raise PermissionError(
+                f"{venue} is a real-money venue. Set TRADING_MODE=live to allow it "
+                f"(currently '{self.trading_mode.value}')."
+            )
 
     def ensure_dirs(self) -> None:
         self.catalog_path.mkdir(parents=True, exist_ok=True)

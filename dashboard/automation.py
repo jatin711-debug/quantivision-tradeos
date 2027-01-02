@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from dashboard.database import Database
 from nautilus_engine.features.streaming import FeatureSnapshot, StreamingFeatureEngine
-from nautilus_engine.live.node import PaperExecutionLedger
+from nautilus_engine.live.paper import PaperExecutionLedger
 from nautilus_engine.strategies.adaptive_regime_strategy import AdaptiveRegimeConfig, evaluate_adaptive
 from nautilus_engine.strategies.base import SignalDecision
 
@@ -79,9 +79,12 @@ class PaperAutomation:
                 ledger.kill_switch_active = bool(saved.get("halted"))
                 ledger.kill_switch_reason = saved.get("halt_reason", "")
                 ledger.cooldown_bars = saved.get("cooldowns", {})
-                ledger.peak_equity = max(ledger.peak_equity, saved.get("peak_equity", 0))
-                if saved.get("day") == ledger._current_day:
-                    ledger.day_start_equity = saved["day_start_equity"]
+                # The saved peak wins over one rebuilt from old trades: an operator
+                # reset may have deliberately started a new, lower baseline.
+                monitor = ledger.equity_monitor
+                monitor.peak_equity = max(saved.get("peak_equity", 0), ledger.total_equity())
+                if saved.get("day") == monitor.day:
+                    monitor.day_start_equity = saved["day_start_equity"]
                 if ledger.kill_switch_active:
                     ledger.auto_trade_enabled = False
             except (ValueError, TypeError, KeyError):
@@ -101,8 +104,9 @@ class PaperAutomation:
         value = json.dumps({
             "config": self.config(), "halted": ledger.kill_switch_active,
             "halt_reason": ledger.kill_switch_reason, "cooldowns": ledger.cooldown_bars,
-            "peak_equity": ledger.peak_equity, "day_start_equity": ledger.day_start_equity,
-            "day": ledger._current_day,
+            "peak_equity": ledger.equity_monitor.peak_equity,
+            "day_start_equity": ledger.equity_monitor.day_start_equity,
+            "day": ledger.equity_monitor.day,
         })
         if value != self._saved:
             if not self.db.set_setting(self.key, value):

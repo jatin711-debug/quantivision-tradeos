@@ -13,13 +13,42 @@ import {
     CartesianGrid,
 } from 'recharts';
 import { Play, Loader2, FlaskConical, AlertTriangle } from 'lucide-react';
+import { apiPost } from '../api/client';
 import { formatCurrency } from './ui';
-
-const API_BASE = 'http://localhost:8000';
 
 const DEFAULT_PORTFOLIOS = {
     equities: 'AAPL,MSFT,NVDA,AMZN,GOOGL,META,AMD,JPM,V,SPY,QQQ',
     crypto: 'BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,AVAXUSDT,LINKUSDT,ADAUSDT',
+};
+
+// How sure a Sharpe ratio is. Short or uneven records score low even when the ratio looks high.
+const SHARPE_PASS_PCT = 95;
+const SHARPE_HINT = `Chance that the true Sharpe ratio is above zero. ${SHARPE_PASS_PCT}% is the usual pass mark. Interest that idle cash would have earned is not deducted.`;
+
+const formatSigned = (amount) => `${amount < 0 ? '-' : '+'}${formatCurrency(Math.abs(amount))}`;
+
+const fundingHint = (coverage) => {
+    if (coverage == null) return 'Only perpetual futures pay or receive funding';
+    return `Paid (-) or received (+) on open positions. Rates known for ${coverage}% of the period.`;
+};
+
+/** Where the candles came from, so a simulated result is never mistaken for a real one. */
+const DataProvenance = ({ result }) => {
+    const skipped = Object.entries(result.skipped_symbols || {});
+    return (
+        <div className="flex items-center flex-wrap gap-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+            {result.synthetic ? (
+                <span className="pill pill-warning">Simulated data, not market prices</span>
+            ) : (
+                <span className="pill pill-neutral">Data: {result.data_source}</span>
+            )}
+            {skipped.length > 0 && (
+                <span title={skipped.map(([sym, why]) => `${sym}: ${why}`).join('\n')}>
+                    Left out: {skipped.map(([sym]) => sym).join(', ')}
+                </span>
+            )}
+        </div>
+    );
 };
 
 export const BacktestLabView = () => {
@@ -30,6 +59,7 @@ export const BacktestLabView = () => {
     const [strategy, setStrategy] = useState('portfolio');
     const [capital, setCapital] = useState(100000);
     const [useMaker, setUseMaker] = useState(true);
+    const [allowSynthetic, setAllowSynthetic] = useState(false);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState(null);
     const [result, setResult] = useState(null);
@@ -50,55 +80,44 @@ export const BacktestLabView = () => {
     const runBacktest = async () => {
         setLoading(true);
         setError(null);
+        setResult(null);
         try {
-            let resp;
+            let data;
             if (strategy === 'portfolio' || strategy === 'portfolio_ml') {
                 const syms = portfolioSymbols
                     .split(',')
                     .map((s) => s.trim().toUpperCase())
                     .filter(Boolean);
-                resp = await fetch(`${API_BASE}/api/backtest/portfolio`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        asset_class: assetClass,
-                        symbols: syms,
-                        timeframe,
-                        capital: Number(capital),
-                        bars: 1200,
-                        days: 730,
-                        top_k_long: 3,
-                        bottom_k_short: assetClass === 'crypto' ? 2 : 0,
-                        rebalance_every_bars: timeframe === '1d' ? (assetClass === 'crypto' ? 7 : 21) : 12,
-                        use_maker_rebalance: useMaker,
-                        use_ml: strategy === 'portfolio_ml',
-                        walk_forward: strategy === 'portfolio_ml',
-                        allow_shorting: assetClass === 'crypto',
-                        allow_synthetic: true,
-                    }),
+                data = await apiPost('/api/backtest/portfolio', {
+                    asset_class: assetClass,
+                    symbols: syms,
+                    timeframe,
+                    capital: Number(capital),
+                    bars: 1200,
+                    days: 730,
+                    top_k_long: 3,
+                    bottom_k_short: assetClass === 'crypto' ? 2 : 0,
+                    rebalance_every_bars: timeframe === '1d' ? (assetClass === 'crypto' ? 7 : 21) : 12,
+                    use_maker_rebalance: useMaker,
+                    use_ml: strategy === 'portfolio_ml',
+                    walk_forward: strategy === 'portfolio_ml',
+                    allow_shorting: assetClass === 'crypto',
+                    allow_synthetic: allowSynthetic,
                 });
             } else {
-                resp = await fetch(`${API_BASE}/api/backtest`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        asset_class: assetClass,
-                        symbol: symbol.trim().toUpperCase(),
-                        timeframe,
-                        strategy,
-                        capital: Number(capital),
-                        bars: 1500,
-                        days: 730,
-                        folds: 3,
-                        use_maker_entries: useMaker,
-                        allow_shorting: true,
-                        allow_synthetic: true,
-                    }),
+                data = await apiPost('/api/backtest', {
+                    asset_class: assetClass,
+                    symbol: symbol.trim().toUpperCase(),
+                    timeframe,
+                    strategy,
+                    capital: Number(capital),
+                    bars: 1500,
+                    days: 730,
+                    folds: 3,
+                    use_maker_entries: useMaker,
+                    allow_shorting: true,
+                    allow_synthetic: allowSynthetic,
                 });
-            }
-            const data = await resp.json();
-            if (!resp.ok) {
-                throw new Error(data.detail || 'Backtest failed');
             }
             setResult(data);
         } catch (err) {
@@ -205,6 +224,19 @@ export const BacktestLabView = () => {
                         />
                         Maker-First
                     </label>
+
+                    <label
+                        className="flex items-center gap-1.5 text-xs px-2 cursor-pointer"
+                        style={{ color: 'var(--text-secondary)' }}
+                        title="Use generated candles when a data provider is unavailable"
+                    >
+                        <input
+                            type="checkbox"
+                            checked={allowSynthetic}
+                            onChange={(e) => setAllowSynthetic(e.target.checked)}
+                        />
+                        Allow simulated data
+                    </label>
                 </div>
             </div>
 
@@ -233,9 +265,11 @@ export const BacktestLabView = () => {
                 </div>
             )}
 
+            {rep && <DataProvenance result={result} />}
+
             {rep && !isWF && (
                 <>
-                    <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-2.5">
+                    <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-9 gap-2.5">
                         {[
                             {
                                 label: 'Total Return',
@@ -245,15 +279,27 @@ export const BacktestLabView = () => {
                             {
                                 label: 'Sharpe Ratio',
                                 value: Number(rep.sharpe_ratio).toFixed(2),
-                                cls: rep.sharpe_ratio >= 1 ? 'price-up' : '',
+                                cls: '',
+                            },
+                            {
+                                label: 'Chance Sharpe > 0',
+                                value: `${Number(rep.sharpe_confidence_pct).toFixed(0)}%`,
+                                cls: rep.sharpe_confidence_pct >= SHARPE_PASS_PCT ? 'price-up' : '',
+                                hint: SHARPE_HINT,
                             },
                             { label: 'Max Drawdown', value: `${Number(rep.max_drawdown_pct).toFixed(2)}%`, cls: 'price-down' },
                             { label: 'Win Rate', value: `${Number(rep.win_rate_pct).toFixed(1)}%`, cls: '' },
                             { label: 'Profit Factor', value: Number(rep.profit_factor).toFixed(2), cls: '' },
                             { label: 'Maker / Taker', value: `${rep.maker_fills || 0} / ${rep.taker_fills || 0}`, cls: '' },
                             { label: 'Commissions', value: formatCurrency(rep.total_commissions), cls: '' },
+                            {
+                                label: 'Net Funding',
+                                value: rep.funding_coverage_pct == null ? 'None' : formatSigned(rep.net_funding),
+                                cls: '',
+                                hint: fundingHint(rep.funding_coverage_pct),
+                            },
                         ].map((kpi) => (
-                            <div key={kpi.label} className="surface-panel p-3">
+                            <div key={kpi.label} className="surface-panel p-3" title={kpi.hint}>
                                 <div className="text-[10px] uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
                                     {kpi.label}
                                 </div>
@@ -353,7 +399,7 @@ export const BacktestLabView = () => {
                     <div className="panel-title">
                         Purged Out-Of-Sample Walk-Forward ML Results ({rep.n_folds} Folds)
                     </div>
-                    <div className="grid grid-cols-2 md:grid-cols-5 gap-2.5">
+                    <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-2.5">
                         <div className="surface-subtle p-3">
                             <div className="text-[10px] uppercase" style={{ color: 'var(--text-muted)' }}>OOS Return</div>
                             <div className={`text-base font-mono font-bold mt-0.5 ${rep.oos_total_return_pct >= 0 ? 'price-up' : 'price-down'}`}>
@@ -363,6 +409,12 @@ export const BacktestLabView = () => {
                         <div className="surface-subtle p-3">
                             <div className="text-[10px] uppercase" style={{ color: 'var(--text-muted)' }}>OOS Avg Sharpe</div>
                             <div className="text-base font-mono font-bold mt-0.5">{rep.oos_avg_sharpe}</div>
+                        </div>
+                        <div className="surface-subtle p-3" title={SHARPE_HINT}>
+                            <div className="text-[10px] uppercase" style={{ color: 'var(--text-muted)' }}>Chance Sharpe &gt; 0</div>
+                            <div className={`text-base font-mono font-bold mt-0.5 ${rep.oos_sharpe_confidence_pct >= SHARPE_PASS_PCT ? 'price-up' : ''}`}>
+                                {Number(rep.oos_sharpe_confidence_pct).toFixed(0)}%
+                            </div>
                         </div>
                         <div className="surface-subtle p-3">
                             <div className="text-[10px] uppercase" style={{ color: 'var(--text-muted)' }}>
@@ -418,7 +470,7 @@ export const BacktestLabView = () => {
                                 <tr>
                                     <th>Fold</th>
                                     <th>Window</th>
-                                    <th className="text-right">{result?.mode === 'portfolio_ml_wf' ? 'Val Rank IC' : 'Val AUC'}</th>
+                                    <th className="text-right">{result?.mode === 'portfolio_ml_wf' ? 'OOS Rank IC' : 'OOS AUC'}</th>
                                     <th className="text-right">OOS Return</th>
                                     <th className="text-right">OOS Sharpe</th>
                                     <th className="text-right">Max DD</th>
@@ -433,7 +485,7 @@ export const BacktestLabView = () => {
                                             {f.test_start.slice(0, 10)} → {f.test_end.slice(0, 10)}
                                         </td>
                                         <td className="text-right font-mono">
-                                            {result?.mode === 'portfolio_ml_wf' ? f.val_rank_ic : f.val_auc}
+                                            {result?.mode === 'portfolio_ml_wf' ? f.oos_rank_ic : f.oos_auc}
                                         </td>
                                         <td className={`text-right font-mono font-semibold ${f.oos_return_pct >= 0 ? 'price-up' : 'price-down'}`}>
                                             {f.oos_return_pct >= 0 ? '+' : ''}{f.oos_return_pct}%

@@ -1,0 +1,12 @@
+# Tool settings only. This repository is run from a checkout, not installed as a package.
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py312"
+extend-exclude = ["node_modules", "target"]
+
+[tool.ruff.lint]
+select = ["E9", "F"]    # Syntax errors, undefined names, unused code

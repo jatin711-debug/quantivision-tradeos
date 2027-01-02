@@ -1,24 +1,20 @@
 """
 Institutional Multi-Asset Cross-Sectional Portfolio Strategy on NautilusTrader.
 
-Runs across an entire basket of symbols simultaneously inside ONE NautilusTrader
-Strategy & unified margin account:
+Runs a whole basket inside one strategy and one margin account. This module
+handles events and execution. What to hold is decided by
+`nautilus_engine.trading.allocation`, which the live rebalancers share.
+
 - Per-symbol compiled O(1) StreamingFeatureEngine
-- Multi-Factor Cross-Sectional Ranking:
-    * Volatility-adjusted momentum & EMA50 trend strength
-    * Linear-regression trend smoothness (slope * R^2 * efficiency ratio)
-    * Optional crypto perpetual funding-rate carry tilt
-- Breadth-Adaptive Net Exposure (bull tilt in broad uptrends, bear tilt in
-  downtrends, market-neutral 50/50 in choppy/mixed regimes)
-- Inverse-Volatility Risk Parity Weighting + Turnover Deadband (prevents fee churn)
-- Portfolio-level Max Drawdown Kill Switch + Maker/Limit or Market execution
+- Rebalances only on a complete cross-section, so every symbol is ranked and
+  sized on a bar from the same timestamp
+- Turnover deadband, graduated drawdown de-risking and a hard kill switch
+- Market or post-only limit execution
 """
 
 from __future__ import annotations
 
-import math
 from collections import deque
-from dataclasses import dataclass
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from nautilus_trader.config import StrategyConfig
@@ -29,52 +25,39 @@ from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.model.instruments import Instrument
 from nautilus_trader.trading.strategy import Strategy
 
+from nautilus_engine.config import RiskGuardrailConfig
 from nautilus_engine.features.streaming import FeatureSnapshot, StreamingFeatureEngine
+from nautilus_engine.trading.allocation import CLOSE_WINDOW, AllocationConfig, FundingPoint, allocate
+from nautilus_engine.trading.risk import EquityMonitor
 
 
 class CrossSectionalPortfolioConfig(StrategyConfig, frozen=True):
-    """Configuration for multi-asset CrossSectionalAlphaStrategy."""
+    """Universe, cadence and execution settings for CrossSectionalAlphaStrategy."""
 
     instrument_ids: Tuple[str, ...]
     bar_types: Tuple[str, ...]
-    venue_name: str = "XNAS"
     is_crypto: bool = False
     warmup_bars: int = 65
-
-    # Cross-Sectional Selection & Rebalancing
-    top_k_long: int = 3
-    bottom_k_short: int = 2
-    allow_shorting: bool = True
     rebalance_every_bars: int = 5           # e.g., 5 daily bars (weekly) or 12 4h bars (48h)
-    target_gross_exposure: float = 0.95     # Max gross notional / equity
-    target_annual_vol: float = 0.14         # Institutional volatility targeting (14% ann vol)
-    max_single_weight: float = 0.30         # Max 30% in any one asset
     min_rebalance_delta_pct: float = 0.05   # Turnover deadband: ignore tiny <5% weight tweaks
-
-    # Execution & Graduated Risk Controls
     use_maker_rebalance: bool = False
     maker_offset_bps: float = 0.5
-    ml_blend_weight: float = 0.45           # Blend weight for PurgedCrossSectionalRanker when provided
-    derisk_dd_level_1: float = 0.06         # Cut exposure to 60% at 6% DD
-    derisk_dd_level_2: float = 0.10         # Cut exposure to 30% at 10% DD
-    max_drawdown_pct: float = 0.20          # Hard portfolio kill switch at 20% DD
+    max_drawdown_pct: float = RiskGuardrailConfig.max_drawdown_pct
 
 
 class CrossSectionalAlphaStrategy(Strategy):
-    """
-    Multi-asset cross-sectional long/short inverse-volatility NautilusTrader Strategy.
-    Uses Jegadeesh-Titman medium-term skip-window momentum + optional Purged ML
-    Cross-Sectional Ranker + volatility targeting + graduated drawdown de-risking.
-    """
+    """Multi-asset long/short strategy that trades towards allocator weights."""
 
     def __init__(
         self,
         config: CrossSectionalPortfolioConfig,
-        derivatives_by_symbol: Optional[Dict[str, Dict[int, Tuple[float, float, float]]]] = None,
+        allocation: AllocationConfig,
+        derivatives_by_symbol: Optional[Dict[str, Dict[int, FundingPoint]]] = None,
         ml_ranker: Optional[Any] = None,
     ):
         super().__init__(config)
         self.cfg = config
+        self.allocation_cfg = allocation
         self.instrument_ids: List[InstrumentId] = [InstrumentId.from_str(x) for x in config.instrument_ids]
         self.bar_types: List[BarType] = [BarType.from_str(x) for x in config.bar_types]
         self.derivatives_by_symbol = derivatives_by_symbol or {}
@@ -85,22 +68,24 @@ class CrossSectionalAlphaStrategy(Strategy):
             iid: StreamingFeatureEngine(warmup_bars=min(55, config.warmup_bars)) for iid in self.instrument_ids
         }
         self.close_history: Dict[InstrumentId, Deque[float]] = {
-            iid: deque(maxlen=130) for iid in self.instrument_ids
+            iid: deque(maxlen=CLOSE_WINDOW) for iid in self.instrument_ids
         }
         self.latest_snapshots: Dict[InstrumentId, FeatureSnapshot] = {}
         self.last_quotes: Dict[InstrumentId, Tuple[float, float]] = {}
 
-        # Synchronous bar-clock tracking across symbols
-        self._last_ts_ns: int = 0
+        # Portfolio clock: one step per timestamp, complete once every symbol has reported
+        self._step_ts: int = 0
+        self._step_marked: bool = True
         self._bar_steps: int = 0
-        self._rebalance_count: int = 0
+        self._rebalance_due: bool = False
+
         self._initial_equity: float = 0.0
-        self._peak_equity: float = 0.0
-        self._current_dd_pct: float = 0.0
-        self._kill_switch_active: bool = False
-        self._kill_switch_reason: str = ""
+        self._equity_monitor = EquityMonitor(config.max_drawdown_pct, max_daily_loss_pct=float("inf"))
+        self.kill_switch_active: bool = False
+        self.kill_switch_reason: str = ""
 
         # Analytics & Attribution
+        self.rebalance_count: int = 0
         self.equity_history: List[Tuple[int, float, float]] = []
         self.completed_trades: List[Dict[str, Any]] = []
         self.pnl_by_symbol: Dict[str, float] = {}
@@ -118,12 +103,12 @@ class CrossSectionalAlphaStrategy(Strategy):
             self.subscribe_quote_ticks(iid)
 
         self._initial_equity = self._get_portfolio_equity()
-        self._peak_equity = self._initial_equity
+        self._equity_monitor.rebase(self._initial_equity)
 
     def on_stop(self) -> None:
-        for iid in self.instruments:
-            self.cancel_all_orders(iid)
-            self.close_all_positions(iid)
+        if not self._step_marked:
+            self._mark_to_market()
+        self._flatten_all()
 
     def on_quote_tick(self, tick: QuoteTick) -> None:
         self.last_quotes[tick.instrument_id] = (float(tick.bid_price), float(tick.ask_price))
@@ -141,7 +126,7 @@ class CrossSectionalAlphaStrategy(Strategy):
         self.completed_trades.append(
             {
                 "symbol": sym,
-                "side": str(event.entry),
+                "side": "LONG" if event.entry == OrderSide.BUY else "SHORT",
                 "entry_price": float(event.avg_px_open),
                 "exit_price": float(event.avg_px_close),
                 "realized_pnl": round(realized, 2),
@@ -152,264 +137,132 @@ class CrossSectionalAlphaStrategy(Strategy):
 
     def on_bar(self, bar: Bar) -> None:
         iid = bar.bar_type.instrument_id
-        if iid not in self.feature_engines:
+        if iid not in self.instruments:
             return
+
+        ts = int(bar.ts_event)
+        if ts > self._step_ts:
+            self._begin_step(ts)
 
         snap = self.feature_engines[iid].update_bar(bar)
         self.latest_snapshots[iid] = snap
         self.close_history[iid].append(snap.close)
 
-        # Advance portfolio clock once per unique timestamp across the universe
-        ts = int(bar.ts_event)
-        if ts > self._last_ts_ns:
-            self._last_ts_ns = ts
-            self._bar_steps += 1
+        if self._cross_section_complete(ts):
+            self._mark_to_market()
+            if self._rebalance_due and not self.kill_switch_active:
+                self._rebalance_due = False
+                self._rebalance_portfolio()
 
-            equity = self._get_portfolio_equity()
-            if self._initial_equity <= 0 and equity > 0:
-                self._initial_equity = equity
-                self._peak_equity = equity
-            if equity > self._peak_equity:
-                self._peak_equity = equity
+    def _begin_step(self, ts: int) -> None:
+        """Advance the clock. A step some symbol never reported for still updates risk."""
+        if not self._step_marked:
+            self._mark_to_market()
+        self._step_ts = ts
+        self._step_marked = False
+        self._bar_steps += 1
+        since_warmup = self._bar_steps - self.cfg.warmup_bars
+        if since_warmup >= 0 and since_warmup % self.cfg.rebalance_every_bars == 0:
+            self._rebalance_due = True
 
-            dd_pct = (
-                max(0.0, (self._peak_equity - equity) / self._peak_equity)
-                if self._peak_equity > 0
-                else 0.0
-            )
-            self._current_dd_pct = dd_pct
-            self.equity_history.append((ts, round(equity, 2), round(dd_pct, 5)))
-
-            if dd_pct >= self.cfg.max_drawdown_pct and not self._kill_switch_active:
-                self._kill_switch_active = True
-                self._kill_switch_reason = (
-                    f"Portfolio max drawdown breached ({dd_pct:.2%} >= {self.cfg.max_drawdown_pct:.2%})"
-                )
-                for inst_id in self.instruments:
-                    self.cancel_all_orders(inst_id)
-                    self.close_all_positions(inst_id)
-                return
-
-            if (
-                not self._kill_switch_active
-                and self._bar_steps >= self.cfg.warmup_bars
-                and (self._bar_steps - self.cfg.warmup_bars) % self.cfg.rebalance_every_bars == 0
-            ):
-                self._rebalance_portfolio(equity)
-
-    def _compute_alpha_score(self, iid: InstrumentId, snap: FeatureSnapshot) -> float:
-        """
-        Institutional Cross-Sectional Factor Score:
-          1. Jegadeesh-Titman medium-term skip-window momentum (avoids 1-week reversal!)
-          2. Structural macro trend (price vs EMA50/EMA200)
-          3. Trend smoothness (R^2 * slope / vol)
-          4. Perpetual funding carry tilt (crypto)
-        """
-        closes = self.close_history[iid]
-        vol = max(snap.realized_vol_20, 0.004)
-        atr_pct = max(snap.atr_pct, 0.004)
-
-        # Medium-term skip-5-bar momentum (60-bar & 120-bar) -> immune to short-term reversal
-        if len(closes) >= 65:
-            r_60_skip5 = (closes[-6] / max(closes[-65], 1e-9)) - 1.0
-        elif len(closes) >= 25:
-            r_60_skip5 = (closes[-4] / max(closes[0], 1e-9)) - 1.0
-        else:
-            r_60_skip5 = 0.0
-
-        r_120_skip5 = (
-            ((closes[-6] / max(closes[0], 1e-9)) - 1.0)
-            if len(closes) >= 120
-            else r_60_skip5
+    def _cross_section_complete(self, ts: int) -> bool:
+        return all(
+            iid in self.latest_snapshots and self.latest_snapshots[iid].ts_ns == ts
+            for iid in self.instruments
         )
 
-        # Risk-adjusted medium-term Sharpe momentum
-        jt_mom = (0.60 * r_60_skip5 + 0.40 * r_120_skip5) / (vol * math.sqrt(60.0))
+    def _mark_to_market(self) -> None:
+        self._step_marked = True
+        equity = self._get_portfolio_equity()
+        breach = self._equity_monitor.update(equity, day=None)
+        drawdown = self._equity_monitor.drawdown(equity)
+        self.equity_history.append((self._step_ts, round(equity, 2), round(drawdown, 5)))
+        if breach is not None and not self.kill_switch_active:
+            self.kill_switch_active = True
+            self.kill_switch_reason = f"Portfolio {breach.message[0].lower()}{breach.message[1:]}"
+            self._flatten_all()
 
-        # Structural trend confirmation
-        ema200_dist = (snap.close - snap.ema_200) / max(snap.ema_200, 1e-9)
-        macro_trend = (snap.price_vs_ema50 / atr_pct) * 0.25 + (ema200_dist / atr_pct) * 0.20
-        smooth_trend = (snap.linreg_slope_pct / atr_pct) * max(0.05, snap.linreg_r2) * 1.5
+    def _flatten_all(self) -> None:
+        for iid in self.instruments:
+            self.cancel_all_orders(iid)
+            self.close_all_positions(iid)
 
-        # Penalize extreme short-term overextension (wait for pullback instead of buying spike)
-        short_rev_guard = -0.35 * max(-2.5, min(2.5, snap.return_zscore_20))
-
-        # Optional crypto funding carry tilt
-        carry_score = 0.0
-        sym = str(iid.symbol)
-        deriv_map = self.derivatives_by_symbol.get(sym)
-        if deriv_map:
-            f_ann, f_z, _ = deriv_map.get(snap.ts_ns, (0.0, 0.0, 0.0))
-            carry_score = -0.18 * max(-2.5, min(2.5, f_z)) - 0.006 * max(-60.0, min(60.0, f_ann))
-
-        return float(jt_mom + macro_trend + smooth_trend + short_rev_guard + carry_score)
-
-    def _rebalance_portfolio(self, equity: float) -> None:
+    def _rebalance_portfolio(self) -> None:
+        equity = self._get_portfolio_equity()
         if equity <= 0:
             return
 
-        raw_ready: List[Tuple[InstrumentId, FeatureSnapshot, float, float]] = []
-        for iid, snap in self.latest_snapshots.items():
-            if not snap.initialized or iid not in self.instruments:
-                continue
-            score = self._compute_alpha_score(iid, snap)
-            vol = max(snap.realized_vol_20, snap.atr_pct * 0.5, 0.004)
-            if math.isfinite(score) and math.isfinite(vol):
-                raw_ready.append((iid, snap, score, vol))
-
-        if len(raw_ready) < 2:
+        ids = {str(iid.symbol): iid for iid in self.instruments}
+        snapshots = {sym: self.latest_snapshots[iid] for sym, iid in ids.items()}
+        closes = {sym: list(self.close_history[iid]) for sym, iid in ids.items()}
+        allocation = allocate(
+            snapshots,
+            closes,
+            self.allocation_cfg,
+            drawdown=self._equity_monitor.drawdown(equity),
+            funding=self._funding_at(snapshots),
+            ml_scores=self._ml_scores(snapshots, closes),
+        )
+        if allocation is None:
             return
 
-        # Optional Purged ML Cross-Sectional Ranker Blend
-        if self.ml_ranker is not None and getattr(self.ml_ranker, "is_fitted", False):
-            snaps_by_sym = {str(iid.symbol): snap for iid, snap, _, _ in raw_ready}
-            closes_by_sym = {str(iid.symbol): list(self.close_history[iid]) for iid, _, _, _ in raw_ready}
-            ml_scores = self.ml_ranker.predict_universe(snaps_by_sym, closes_by_sym)
+        self.rebalance_count += 1
+        for sym, weight in allocation.weights.items():
+            self.cancel_all_orders(ids[sym])
+            self._trade_towards(ids[sym], weight, snapshots[sym].close, equity)
 
-            # Z-score institutional factor scores across universe before blending
-            f_vals = [x[2] for x in raw_ready]
-            f_mean = sum(f_vals) / len(f_vals)
-            f_std = math.sqrt(sum((v - f_mean) ** 2 for v in f_vals) / len(f_vals))
-            w_ml = max(0.0, min(1.0, self.cfg.ml_blend_weight))
+    def _funding_at(self, snapshots: Dict[str, FeatureSnapshot]) -> Dict[str, FundingPoint]:
+        points = {
+            sym: self.derivatives_by_symbol.get(sym, {}).get(snap.ts_ns)
+            for sym, snap in snapshots.items()
+        }
+        return {sym: point for sym, point in points.items() if point is not None}
 
-            ready: List[Tuple[InstrumentId, FeatureSnapshot, float, float]] = []
-            for iid, snap, f_score, vol in raw_ready:
-                f_z = (f_score - f_mean) / f_std if f_std > 1e-9 else 0.0
-                ml_z = ml_scores.get(str(iid.symbol), 0.0)
-                blended = (1.0 - w_ml) * f_z + w_ml * ml_z
-                # Keep sign scale consistent with institutional selection thresholds
-                ready.append((iid, snap, blended, vol))
+    def _ml_scores(
+        self, snapshots: Dict[str, FeatureSnapshot], closes: Dict[str, List[float]],
+    ) -> Optional[Dict[str, float]]:
+        if self.ml_ranker is None or not self.ml_ranker.is_fitted:
+            return None
+        return self.ml_ranker.predict_universe(snapshots, closes)
+
+    def _trade_towards(self, iid: InstrumentId, target_w: float, price: float, equity: float) -> None:
+        """Submit the order that moves one position to its target weight, if it is worth it."""
+        current_qty = self._get_signed_position_qty(iid)
+        if target_w == 0.0:
+            if current_qty:
+                self.close_all_positions(iid)
+            return
+        if abs(target_w - current_qty * price / equity) < self.cfg.min_rebalance_delta_pct:
+            return
+
+        inst = self.instruments[iid]
+        delta = target_w * equity / price - current_qty
+        size = abs(delta) if self.cfg.is_crypto else float(int(abs(delta)))
+        min_qty = float(inst.min_quantity) if inst.min_quantity is not None else 1.0
+        if size < min_qty or float(inst.make_qty(size)) <= 0:
+            return
+
+        side = OrderSide.BUY if delta > 0 else OrderSide.SELL
+        if self.cfg.use_maker_rebalance:
+            bid, ask = self.last_quotes.get(iid, (price, price))
+            offset = self.cfg.maker_offset_bps / 10_000.0
+            limit_px = bid * (1.0 - offset) if side == OrderSide.BUY else ask * (1.0 + offset)
+            order = self.order_factory.limit(
+                instrument_id=iid,
+                order_side=side,
+                quantity=inst.make_qty(size),
+                price=inst.make_price(limit_px),
+                time_in_force=TimeInForce.GTC,
+                post_only=True,
+            )
         else:
-            ready = raw_ready
-
-        # Cancel any stale unfilled rebalance limit orders before placing fresh targets
-        for iid in self.instruments:
-            self.cancel_all_orders(iid)
-
-        # 1. Volatility Targeting: automatically scale down into cash during volatility spikes!
-        avg_bar_vol = sum(x[3] for x in ready) / len(ready)
-        bars_yr = 2190.0 if self.cfg.is_crypto else 252.0
-        est_ann_vol = avg_bar_vol * math.sqrt(bars_yr) * 0.72  # diversification factor across basket
-        vol_scale = min(1.0, self.cfg.target_annual_vol / max(est_ann_vol, 0.05))
-
-        # 2. Graduated Drawdown De-Risking (preserves capital without permanent lock-out!)
-        dd_scale = 1.0
-        if self._current_dd_pct >= self.cfg.derisk_dd_level_2:
-            dd_scale = 0.30
-        elif self._current_dd_pct >= self.cfg.derisk_dd_level_1:
-            dd_scale = 0.60
-
-        effective_gross = self.cfg.target_gross_exposure * vol_scale * dd_scale
-
-        # 3. Cross-sectional market breadth determines Long/Short net tilt
-        bull_count = sum(1 for _, s, _, _ in ready if s.close > s.ema_50)
-        breadth = bull_count / len(ready)
-
-        if not self.cfg.allow_shorting:
-            long_budget = effective_gross
-            short_budget = 0.0
-        elif breadth >= 0.55:
-            # Broad bull regime: ride leaders long, keep light defensive hedge on broken laggards
-            long_budget = effective_gross * 0.85
-            short_budget = effective_gross * 0.15
-        elif breadth <= 0.35:
-            # Broad bear regime: tilt short on broken laggards, stay mostly cash/defensive on longs
-            long_budget = effective_gross * 0.20
-            short_budget = effective_gross * 0.80
-        else:
-            # Mixed regime: balanced market-neutral 55/45
-            long_budget = effective_gross * 0.55
-            short_budget = effective_gross * 0.45
-
-        # Sort descending by composite institutional factor score
-        ready.sort(key=lambda x: x[2], reverse=True)
-
-        # Select Top-K longs strictly above EMA50 (never catch falling knives in a bear market)
-        long_candidates = [x for x in ready[: self.cfg.top_k_long] if x[2] > 0.25 and x[1].close > x[1].ema_50]
-        selected_long_ids = {x[0] for x in long_candidates}
-
-        # Select Bottom-K shorts strictly below BOTH EMA50 and EMA200 (only short true downtrends)
-        short_candidates = []
-        if short_budget > 0 and self.cfg.bottom_k_short > 0:
-            tail = [x for x in reversed(ready) if x[0] not in selected_long_ids]
-            short_candidates = [
-                x for x in tail[: self.cfg.bottom_k_short]
-                if x[2] < -0.35 and x[1].close < x[1].ema_50 and x[1].close < x[1].ema_200
-            ]
-
-        # Inverse-Volatility Risk Parity weights
-        target_weights: Dict[InstrumentId, float] = {iid: 0.0 for iid in self.instruments}
-
-        if long_candidates:
-            inv_vols = [1.0 / x[3] for x in long_candidates]
-            iv_sum = sum(inv_vols)
-            for (iid, _, _, _), iv in zip(long_candidates, inv_vols):
-                w = min(self.cfg.max_single_weight, long_budget * (iv / iv_sum))
-                target_weights[iid] = w
-
-        if short_candidates:
-            inv_vols = [1.0 / x[3] for x in short_candidates]
-            iv_sum = sum(inv_vols)
-            for (iid, _, _, _), iv in zip(short_candidates, inv_vols):
-                w = min(self.cfg.max_single_weight, short_budget * (iv / iv_sum))
-                target_weights[iid] = -w
-
-        # Execute delta orders respecting turnover deadband
-        self._rebalance_count += 1
-        for iid, target_w in target_weights.items():
-            snap = self.latest_snapshots.get(iid)
-            inst = self.instruments.get(iid)
-            if snap is None or inst is None or snap.close <= 0:
-                continue
-
-            cur_signed_qty = self._get_signed_position_qty(iid)
-            cur_w = (cur_signed_qty * snap.close) / max(equity, 1e-9)
-
-            # Turnover deadband (always allow flattening to 0 when dropped from top/bottom K)
-            if target_w != 0.0 and abs(target_w - cur_w) < self.cfg.min_rebalance_delta_pct:
-                continue
-
-            if target_w == 0.0:
-                if abs(cur_signed_qty) > 0:
-                    self.close_all_positions(iid)
-                continue
-
-            target_signed_qty = (target_w * equity) / snap.close
-            delta_qty = target_signed_qty - cur_signed_qty
-            abs_delta = abs(delta_qty)
-
-            min_qty = float(inst.min_quantity) if inst.min_quantity is not None else 1.0
-            if not self.cfg.is_crypto:
-                abs_delta = float(int(abs_delta))
-            if abs_delta < min_qty:
-                continue
-
-            qty_obj = inst.make_qty(abs_delta)
-            if float(qty_obj) <= 0:
-                continue
-
-            side = OrderSide.BUY if delta_qty > 0 else OrderSide.SELL
-
-            if self.cfg.use_maker_rebalance:
-                bid, ask = self.last_quotes.get(iid, (snap.close, snap.close))
-                offset = self.cfg.maker_offset_bps / 10_000.0
-                limit_px = bid * (1.0 - offset) if side == OrderSide.BUY else ask * (1.0 + offset)
-                order = self.order_factory.limit(
-                    instrument_id=iid,
-                    order_side=side,
-                    quantity=qty_obj,
-                    price=inst.make_price(limit_px),
-                    time_in_force=TimeInForce.GTC,
-                    post_only=True,
-                )
-            else:
-                order = self.order_factory.market(
-                    instrument_id=iid,
-                    order_side=side,
-                    quantity=qty_obj,
-                    time_in_force=TimeInForce.GTC,
-                )
-            self.submit_order(order)
+            order = self.order_factory.market(
+                instrument_id=iid,
+                order_side=side,
+                quantity=inst.make_qty(size),
+                time_in_force=TimeInForce.GTC,
+            )
+        self.submit_order(order)
 
     def _get_signed_position_qty(self, iid: InstrumentId) -> float:
         total = 0.0

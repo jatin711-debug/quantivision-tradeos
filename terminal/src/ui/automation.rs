@@ -230,6 +230,11 @@ pub(super) fn draw(f: &mut Frame, p: Palette, a: Rect, app: &App) {
             p.text,
         );
         let pos = app.quote().and_then(|q| q.positions.first());
+        let holding_limit = app
+            .feed
+            .as_ref()
+            .and_then(|feed| feed.automation.as_ref())
+            .map_or(0, |cfg| cfg.max_holding_bars);
         let rows = detail.height.saturating_sub(u16::from(pos.is_some()));
         let cols = if detail.width >= 60 { 2 } else { 1 };
         let check_rows = (info.checks.len() as u16).div_ceil(cols);
@@ -291,9 +296,10 @@ pub(super) fn draw(f: &mut Frame, p: Palette, a: Rect, app: &App) {
                 detail,
                 detail.height - 1,
                 format!(
-                    "{} · {} / 96 bars held",
+                    "{} · {} / {} bars held",
                     pos.source.to_uppercase(),
-                    pos.bars_held
+                    pos.bars_held,
+                    holding_limit
                 )
                 .fg(p.text),
             );

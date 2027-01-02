@@ -14,12 +14,9 @@ Usage:
 """
 
 import sqlite3
-import json
 import logging
-from datetime import datetime, date
 from typing import List, Optional, Dict, Any
 from dataclasses import dataclass, asdict
-from pathlib import Path
 from contextlib import contextmanager
 
 logger = logging.getLogger(__name__)

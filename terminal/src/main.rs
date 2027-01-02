@@ -62,6 +62,9 @@ struct Args {
     /// Base URL of the QuantiVision FastAPI dashboard.
     #[arg(long, env = "QV_SERVER", default_value = "http://127.0.0.1:8000")]
     server: String,
+    /// API token, when the dashboard sets DASHBOARD_API_TOKEN.
+    #[arg(long, env = "QV_API_TOKEN", hide_env_values = true)]
+    token: Option<String>,
     #[arg(long, value_enum, default_value = "crypto")]
     market: Market,
     /// Ticker to select, for example BTC or AAPL.
@@ -129,7 +132,7 @@ async fn main() -> Result<()> {
     let mut network = if args.demo {
         None
     } else {
-        Some(Network::new(&args.server)?)
+        Some(Network::new(&args.server, args.token.as_deref())?)
     };
     if args.snapshot {
         if let Some(net) = network.as_mut() {

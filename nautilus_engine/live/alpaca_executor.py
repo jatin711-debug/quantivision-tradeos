@@ -1,48 +1,61 @@
 """
-Alpaca Paper & Live Trading Execution Adapter (US Equities).
+Alpaca Paper & Live execution for US equities and spot crypto.
 
-Connects directly to Alpaca's free Paper Trading API (`paper-api.alpaca.markets`)
-or Live Brokerage API (`api.alpaca.markets`) + Alpaca Market Data Quotes:
-- Account & Position reconciliation
-- Maker-First passive limit orders anchored at live bid/ask touch (or market fallback)
-- Hard Pre-Trade Risk Guardrails (max notional, max gross exposure, daily loss halt)
-- Broker-Level Emergency Kill Switch (cancel all orders + liquidate all positions)
-- Full Dry-Run mode when API keys are absent or dry_run=True
+`AlpacaBrokerClient` is the REST client, `AlpacaLiveExecutor` the portfolio
+reconciler built on it. The live endpoint moves real money and additionally
+requires TRADING_MODE=live for rebalances.
+
+Coins are written as pairs ("BTC/USD"), which is how this module tells them from
+stocks. Equity strategies leave coins in the account alone. To trade them as
+well, use `AlpacaMultiAssetClient`.
 """
 
 from __future__ import annotations
 
-import logging
-from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from decimal import Decimal
+from typing import Any, Collection, Dict, List, Optional, Union
+from urllib.parse import quote
 
 import requests
 
-from nautilus_engine.config import AssetClassType, RiskGuardrailConfig, get_settings
-from nautilus_engine.live.target_weights import compute_live_target_weights
+from nautilus_engine.config import AssetClassType, get_settings
+from nautilus_engine.live.broker import (
+    BrokerError,
+    BrokerUnreachable,
+    Holding,
+    OrderIntent,
+    Quote,
+    SymbolRules,
+    plain,
+    wait_until,
+)
+from nautilus_engine.live.reconcile import PortfolioReconciler
 
-logger = logging.getLogger(__name__)
+NOT_CONFIGURED = "Alpaca credentials are not configured"
+MAX_LISTED_ORDERS = 500
 
+# Coins trade around the clock, so Alpaca has no "day" orders for them
+CRYPTO_TIME_IN_FORCE = "gtc"
 
-@dataclass
-class BrokerOrderIntent:
-    symbol: str
-    side: str               # "buy" | "sell"
-    qty: float
-    order_type: str         # "limit" | "market"
-    limit_price: Optional[float]
-    est_notional: float
-    status: str             # "DRY_RUN" | "SUBMITTED" | "REJECTED"
-    broker_order_id: str = ""
-    reason: str = ""
-
-    def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+# Entries are sized in whole shares. Fractional holdings can still be closed in full.
+EQUITY_RULES = SymbolRules(
+    tick_size=Decimal("0.01"), qty_step=Decimal(1), min_notional=1.0, fractional_close=True,
+)
+# Dry runs only. Live runs ask Alpaca for each coin's own increments.
+OFFLINE_CRYPTO_RULES = SymbolRules(
+    tick_size=Decimal("0.01"), qty_step=Decimal("0.0001"), min_qty=Decimal("0.0001"),
+    min_notional=1.0, fractional_close=True,
+)
 
 
 class AlpacaBrokerClient:
-    """Lightweight institutional REST client for Alpaca Paper / Live US Equities."""
+    """REST client for the Alpaca trading and market data APIs."""
+
+    broker = "alpaca"
+    asset_class = AssetClassType.EQUITIES
+    supports_shorting = True
+    supports_reversal = False       # Alpaca rejects an order larger than the position it closes
 
     def __init__(
         self,
@@ -67,49 +80,46 @@ class AlpacaBrokerClient:
     def is_configured(self) -> bool:
         return bool(self.api_key and self.api_secret)
 
-    def _headers(self) -> Dict[str, str]:
-        return {
-            "APCA-API-KEY-ID": self.api_key,
-            "APCA-API-SECRET-KEY": self.api_secret,
-            "Content-Type": "application/json",
-        }
+    @property
+    def is_real_money(self) -> bool:
+        return not self.paper
+
+    @property
+    def mode(self) -> str:
+        return "paper" if self.paper else "live"
+
+    # ------------------------------------------------------------------
+    # Account state
+    # ------------------------------------------------------------------
 
     def get_account(self) -> Dict[str, Any]:
         if not self.is_configured:
-            return {
-                "connected": False,
-                "mode": "paper" if self.paper else "live",
-                "reason": "ALPACA_API_KEY / ALPACA_API_SECRET not set in .env",
-            }
-        resp = requests.get(f"{self.trading_url}/v2/account", headers=self._headers(), timeout=self.timeout)
-        resp.raise_for_status()
-        d = resp.json()
-        eq = float(d.get("equity", 0.0))
-        last_eq = float(d.get("last_equity", eq) or eq)
-        day_pnl = eq - last_eq
+            return {"connected": False, "mode": self.mode, "reason": NOT_CONFIGURED}
+        d = self._trading("GET", "/v2/account")
+        equity = float(d.get("equity", 0.0))
+        last_equity = float(d.get("last_equity", equity) or equity)
+        day_pnl = equity - last_equity
         return {
             "connected": True,
-            "mode": "paper" if self.paper else "live",
+            "mode": self.mode,
             "account_number": d.get("account_number", ""),
             "status": d.get("status", ""),
-            "equity": round(eq, 2),
+            "equity": round(equity, 2),
+            "day_start_equity": last_equity,
             "cash": round(float(d.get("cash", 0.0)), 2),
             "buying_power": round(float(d.get("buying_power", 0.0)), 2),
             "day_pnl": round(day_pnl, 2),
-            "day_pnl_pct": round((day_pnl / max(last_eq, 1e-9)) * 100.0, 2),
+            "day_pnl_pct": round((day_pnl / max(last_equity, 1e-9)) * 100.0, 2),
             "trading_blocked": bool(d.get("trading_blocked", False)),
         }
 
     def list_positions(self) -> Dict[str, Dict[str, Any]]:
         if not self.is_configured:
             return {}
-        resp = requests.get(f"{self.trading_url}/v2/positions", headers=self._headers(), timeout=self.timeout)
-        resp.raise_for_status()
-        out: Dict[str, Dict[str, Any]] = {}
-        for p in resp.json():
-            sym = str(p["symbol"]).upper()
-            out[sym] = {
-                "symbol": sym,
+        return {
+            str(p["symbol"]).upper(): {
+                "symbol": str(p["symbol"]).upper(),
+                "asset_class": p.get("asset_class", "us_equity"),
                 "qty": float(p["qty"]),
                 "side": str(p["side"]).upper(),
                 "avg_entry_price": float(p["avg_entry_price"]),
@@ -117,82 +127,92 @@ class AlpacaBrokerClient:
                 "market_value": float(p["market_value"]),
                 "unrealized_pl": float(p["unrealized_pl"]),
             }
-        return out
+            for p in self._trading("GET", "/v2/positions")
+        }
+
+    def holdings(self) -> Dict[str, Holding]:
+        return {
+            symbol: Holding(
+                symbol, p["qty"], p["current_price"], tradable=p["asset_class"] == "us_equity",
+            )
+            for symbol, p in self.list_positions().items()
+        }
+
+    def symbol_rules(self, symbols: List[str]) -> Dict[str, SymbolRules]:
+        return {s: self._crypto_rules(s) if is_pair(s) else EQUITY_RULES for s in symbols}
+
+    def offline_symbol_rules(self, symbols: List[str]) -> Dict[str, SymbolRules]:
+        return {s: OFFLINE_CRYPTO_RULES if is_pair(s) else EQUITY_RULES for s in symbols}
+
+    def _crypto_rules(self, pair: str) -> SymbolRules:
+        asset = self._trading("GET", f"/v2/assets/{quote(pair, safe='')}")
+        if not asset.get("tradable"):
+            raise BrokerError(f"{pair} cannot be traded on this account")
+        return SymbolRules(
+            tick_size=Decimal(str(asset["price_increment"])),
+            qty_step=Decimal(str(asset["min_trade_increment"])),
+            min_qty=Decimal(str(asset["min_order_size"])),
+            min_notional=1.0,
+            fractional_close=True,
+        )
+
+    # ------------------------------------------------------------------
+    # Market data
+    # ------------------------------------------------------------------
+
+    def quotes(self, symbols: List[str]) -> Dict[str, Quote]:
+        pairs = [s for s in symbols if is_pair(s)]
+        found = self.get_latest_quotes([s for s in symbols if not is_pair(s)])
+        found.update(self.get_latest_crypto_quotes(pairs))
+        return {s: Quote(q["bid"], q["ask"]) for s, q in found.items()}
 
     def get_latest_quotes(self, symbols: List[str]) -> Dict[str, Dict[str, float]]:
-        if not self.is_configured or not symbols:
-            return {}
-        resp = requests.get(
-            f"{self.data_url}/v2/stocks/quotes/latest",
-            headers=self._headers(),
-            params={"symbols": ",".join(s.upper() for s in symbols), "feed": self.data_feed},
-            timeout=self.timeout,
+        return self._latest_quotes(
+            "/v2/stocks/quotes/latest",
+            {"symbols": ",".join(s.upper() for s in symbols), "feed": self.data_feed},
         )
-        if not resp.ok:
-            return {}
-        quotes = resp.json().get("quotes") or {}
-        out: Dict[str, Dict[str, float]] = {}
-        for sym, q in quotes.items():
-            bp, ap = float(q.get("bp", 0.0)), float(q.get("ap", 0.0))
-            if bp > 0 and ap > 0:
-                out[sym.upper()] = {"bid": bp, "ask": ap, "mid": 0.5 * (bp + ap)}
-        return out
 
     def get_latest_crypto_quotes(self, symbols: List[str]) -> Dict[str, Dict[str, float]]:
         """Fetch live 24/7 crypto bid/ask quotes from Alpaca Crypto Data API (e.g., 'BTC/USD')."""
-        if not self.is_configured or not symbols:
+        pairs = [_crypto_pair(s) for s in symbols]
+        return self._latest_quotes("/v1beta3/crypto/us/latest/quotes", {"symbols": ",".join(pairs)})
+
+    def _latest_quotes(self, path: str, params: Dict[str, str]) -> Dict[str, Dict[str, float]]:
+        """Two-sided quotes. A symbol without one is left out, and so is everything on an error."""
+        if not self.is_configured or not params["symbols"]:
             return {}
-        norm_syms = [s.upper() if "/" in s else f"{s.upper()[:-3]}/USD" if s.upper().endswith("USD") else s.upper() for s in symbols]
-        resp = requests.get(
-            f"{self.data_url}/v1beta3/crypto/us/latest/quotes",
-            headers=self._headers(),
-            params={"symbols": ",".join(norm_syms)},
-            timeout=self.timeout,
-        )
-        if not resp.ok:
+        try:
+            payload = self._request("GET", f"{self.data_url}{path}", params=params)
+        except BrokerError:
             return {}
-        quotes = resp.json().get("quotes") or {}
         out: Dict[str, Dict[str, float]] = {}
-        for sym, q in quotes.items():
-            bp, ap = float(q.get("bp", 0.0)), float(q.get("ap", 0.0))
-            if bp > 0 and ap > 0:
-                out[sym.upper()] = {"bid": bp, "ask": ap, "mid": 0.5 * (bp + ap)}
+        for symbol, q in (payload.get("quotes") or {}).items():
+            bid, ask = float(q.get("bp", 0.0)), float(q.get("ap", 0.0))
+            if bid > 0 and ask > 0:
+                out[symbol.upper()] = {"bid": bid, "ask": ask, "mid": 0.5 * (bid + ask)}
         return out
+
+    # ------------------------------------------------------------------
+    # Orders
+    # ------------------------------------------------------------------
 
     def list_orders(self, status: str = "open") -> List[Dict[str, Any]]:
         if not self.is_configured:
             return []
-        resp = requests.get(
-            f"{self.trading_url}/v2/orders",
-            headers=self._headers(),
-            params={"status": status},
-            timeout=self.timeout,
-        )
-        resp.raise_for_status()
-        return resp.json()
-
-    def get_order(self, order_id: str) -> Dict[str, Any]:
-        resp = requests.get(
-            f"{self.trading_url}/v2/orders/{order_id}",
-            headers=self._headers(),
-            timeout=self.timeout,
-        )
-        resp.raise_for_status()
-        return resp.json()
+        return self._trading("GET", "/v2/orders", params={"status": status, "limit": MAX_LISTED_ORDERS})
 
     def submit_order(
         self,
         symbol: str,
         side: str,
-        qty: float,
+        qty: Union[float, Decimal],
         order_type: str = "limit",
-        limit_price: Optional[float] = None,
+        limit_price: Optional[Union[float, Decimal]] = None,
         time_in_force: str = "day",
     ) -> Dict[str, Any]:
-        qty_str = str(int(qty)) if float(qty).is_integer() else f"{float(qty):.8f}".rstrip("0").rstrip(".")
         payload: Dict[str, Any] = {
             "symbol": symbol.upper(),
-            "qty": qty_str,
+            "qty": plain(round(Decimal(str(qty)), 8)),
             "side": side.lower(),
             "type": order_type.lower(),
             "time_in_force": time_in_force.lower(),
@@ -201,218 +221,144 @@ class AlpacaBrokerClient:
             if limit_price is None or limit_price <= 0:
                 raise ValueError("limit_price required for limit order")
             payload["limit_price"] = f"{limit_price:.2f}"
-        resp = requests.post(
-            f"{self.trading_url}/v2/orders",
-            headers=self._headers(),
-            json=payload,
-            timeout=self.timeout,
+        return self._trading("POST", "/v2/orders", json=payload)
+
+    def place(self, order: OrderIntent) -> str:
+        result = self.submit_order(
+            symbol=order.symbol,
+            side=order.side,
+            qty=order.qty,
+            order_type=order.order_type,
+            limit_price=order.limit_price,
+            time_in_force=CRYPTO_TIME_IN_FORCE if is_pair(order.symbol) else "day",
         )
-        resp.raise_for_status()
-        return resp.json()
+        return str(result.get("id", ""))
+
+    def cancel_open_orders(self, symbols: Collection[str]) -> None:
+        def open_orders() -> List[Dict[str, Any]]:
+            return [o for o in self.list_orders() if _listed_symbol(o) in symbols]
+
+        for order in open_orders():
+            try:
+                self._trading("DELETE", f"/v2/orders/{order['id']}")
+            except BrokerUnreachable:
+                raise
+            except BrokerError:
+                pass    # Filled or already being cancelled. The check below decides.
+        if not wait_until(lambda: not open_orders()):
+            left = sorted({_listed_symbol(o) for o in open_orders()})
+            raise BrokerError(f"Orders are still open after cancelling: {', '.join(left)}")
 
     def close_position(self, symbol: str) -> Dict[str, Any]:
         """Immediately liquidate a single open position (and cancel its open orders)."""
         if not self.is_configured:
-            return {"ok": False, "reason": "Alpaca credentials not configured"}
-        clean_sym = symbol.upper().replace("/", "")
-        resp = requests.delete(
-            f"{self.trading_url}/v2/positions/{clean_sym}",
-            headers=self._headers(),
-            timeout=self.timeout,
-        )
-        resp.raise_for_status()
-        return resp.json()
+            return {"ok": False, "reason": NOT_CONFIGURED}
+        return self._trading("DELETE", f"/v2/positions/{symbol.upper().replace('/', '')}")
 
     def emergency_flatten_all(self) -> Dict[str, Any]:
-        """Broker-level Emergency Kill Switch: cancel all open orders & close all positions."""
+        """
+        Cancel every order and close every position.
+
+        `ok` means Alpaca accepted every request. `flat` means no position is
+        left, which can take until the market opens.
+        """
         if not self.is_configured:
-            return {"ok": False, "reason": "Alpaca credentials not configured"}
-        r_cancel = requests.delete(f"{self.trading_url}/v2/orders", headers=self._headers(), timeout=self.timeout)
-        r_close = requests.delete(
-            f"{self.trading_url}/v2/positions",
-            headers=self._headers(),
-            params={"cancel_orders": "true"},
-            timeout=self.timeout,
-        )
+            return {"ok": False, "configured": False, "reason": NOT_CONFIGURED}
+        failed: Dict[str, str] = {}
+        for label, path, params in (
+            ("orders", "/v2/orders", None),
+            ("positions", "/v2/positions", {"cancel_orders": "true"}),
+        ):
+            try:
+                results = self._trading("DELETE", path, params=params) or []
+                failed.update(_multi_status_failures(results))
+            except BrokerError as exc:
+                failed[label] = str(exc)
+        try:
+            wait_until(lambda: not self.list_positions(), attempts=4)
+            remaining = sorted(self.list_positions())
+        except BrokerError as exc:
+            failed["verification"] = str(exc)
+            remaining = None
         return {
-            "ok": r_cancel.ok and r_close.ok,
-            "cancel_status": r_cancel.status_code,
-            "close_status": r_close.status_code,
+            "ok": not failed,
+            "configured": True,
+            "flat": remaining == [],
+            "failed": failed,
+            "remaining": remaining,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
 
+    # ------------------------------------------------------------------
+    # HTTP
+    # ------------------------------------------------------------------
 
-class AlpacaLiveExecutor:
-    """
-    Production portfolio reconciler executing CrossSectional + ML signals on Alpaca Paper/Live.
-    """
+    def _trading(self, method: str, path: str, **kwargs: Any) -> Any:
+        return self._request(method, f"{self.trading_url}{path}", **kwargs)
 
-    def __init__(
-        self,
-        client: Optional[AlpacaBrokerClient] = None,
-        risk: Optional[RiskGuardrailConfig] = None,
-    ):
-        self.client = client or AlpacaBrokerClient()
-        self.risk = risk or get_settings().risk
+    def _request(self, method: str, url: str, **kwargs: Any) -> Any:
+        headers = {"APCA-API-KEY-ID": self.api_key, "APCA-API-SECRET-KEY": self.api_secret}
+        try:
+            resp = requests.request(method, url, headers=headers, timeout=self.timeout, **kwargs)
+        except requests.RequestException as exc:
+            raise BrokerUnreachable(f"Alpaca did not answer ({type(exc).__name__})") from exc
+        if resp.status_code >= 500:
+            raise BrokerUnreachable(f"Alpaca server error {resp.status_code}")
+        if not resp.ok:
+            raise BrokerError(f"Alpaca {resp.status_code}: {_error_message(resp)}")
+        return resp.json() if resp.content else None
 
-    def reconcile_portfolio(
-        self,
-        symbols: List[str],
-        timeframe: str = "1d",
-        top_k_long: int = 3,
-        bottom_k_short: int = 0,
-        allow_shorting: bool = False,
-        use_ml: bool = True,
-        use_limit_orders: bool = True,
-        min_rebalance_delta_pct: float = 0.04,
-        dry_run: bool = True,
-        simulated_equity: float = 100_000.0,
-        refresh_data: bool = True,
-        allow_synthetic_fallback: bool = False,
-    ) -> Dict[str, Any]:
-        """
-        Compute live target weights and reconcile live Alpaca Paper/Live positions
-        with strict pre-trade risk guardrails.
-        """
-        live_mode = (not dry_run) and self.client.is_configured
-        account = self.client.get_account() if live_mode else {
-            "connected": self.client.is_configured,
-            "mode": "dry_run",
-            "equity": simulated_equity,
-            "day_pnl_pct": 0.0,
-        }
 
-        equity = float(account.get("equity", simulated_equity))
-        day_pnl_pct = float(account.get("day_pnl_pct", 0.0)) / 100.0
+class AlpacaMultiAssetClient(AlpacaBrokerClient):
+    """Also places orders in coins. Alpaca holds them unleveraged and long only."""
 
-        # Pre-trade Daily Loss Circuit Breaker
-        if day_pnl_pct <= -self.risk.max_daily_loss_pct:
-            return {
-                "ok": False,
-                "mode": "live" if live_mode else "dry_run",
-                "halted_by_risk": True,
-                "reason": f"Daily loss {day_pnl_pct:.2%} breached limit {-self.risk.max_daily_loss_pct:.2%}",
-                "orders": [],
-            }
+    supports_shorting = False
 
-        target_weights, diag = compute_live_target_weights(
-            symbols=symbols,
-            asset_class=AssetClassType.EQUITIES,
-            timeframe=timeframe,
-            top_k_long=top_k_long,
-            bottom_k_short=bottom_k_short,
-            allow_shorting=allow_shorting,
-            use_ml=use_ml,
-            refresh_data=refresh_data,
-            allow_synthetic_fallback=allow_synthetic_fallback,
-        )
-
-        cur_positions = self.client.list_positions() if live_mode else {}
-        live_quotes = self.client.get_latest_quotes(list(target_weights.keys())) if live_mode else {}
-        latest_prices = diag["latest_prices"]
-
-        orders: List[BrokerOrderIntent] = []
-        # Cancel stale orders first before submitting new rebalance legs
-        if live_mode:
-            requests.delete(f"{self.client.trading_url}/v2/orders", headers=self.client._headers(), timeout=10)
-
-        # Build union of current broker symbols + target universe (so dropped positions flatten)
-        all_syms = sorted(set(target_weights.keys()) | set(cur_positions.keys()))
-
-        for sym in all_syms:
-            tgt_w = float(target_weights.get(sym, 0.0))
-            # Enforce single-position notional cap
-            tgt_w = max(-self.risk.max_position_notional_pct, min(self.risk.max_position_notional_pct, tgt_w))
-
-            pos = cur_positions.get(sym)
-            cur_qty = float(pos["qty"]) if pos else 0.0
-            px = live_quotes.get(sym, {}).get("mid") or (pos["current_price"] if pos else latest_prices.get(sym, 0.0))
-            if px <= 0:
-                continue
-
-            cur_w = (cur_qty * px) / max(equity, 1e-9)
-            if tgt_w != 0.0 and abs(tgt_w - cur_w) < min_rebalance_delta_pct:
-                continue
-
-            target_qty = int((tgt_w * equity) / px)
-            delta_qty = target_qty - int(cur_qty)
-            if delta_qty == 0:
-                continue
-
-            side = "buy" if delta_qty > 0 else "sell"
-            abs_qty = abs(delta_qty)
-            est_notional = abs_qty * px
-
-            # Maker-first passive limit price with institutional spread collar
-            # (never anchor to wide >50bps pre-market/illiquid IEX quotes)
-            order_type = "limit" if use_limit_orders else "market"
-            limit_px: Optional[float] = None
-            if order_type == "limit":
-                q = live_quotes.get(sym)
-                ref_close = latest_prices.get(sym, px)
-                if q and q["mid"] > 0 and ((q["ask"] - q["bid"]) / q["mid"]) <= 0.005:
-                    limit_px = round(q["bid"] if side == "buy" else q["ask"], 2)
-                else:
-                    # Tight passive limit anchored around last regular-session close
-                    limit_px = round(ref_close * (0.9995 if side == "buy" else 1.0005), 2)
-
-            if live_mode:
-                try:
-                    res = self.client.submit_order(
-                        symbol=sym,
-                        side=side,
-                        qty=abs_qty,
-                        order_type=order_type,
-                        limit_price=limit_px,
-                        time_in_force="day",
-                    )
-                    orders.append(
-                        BrokerOrderIntent(
-                            symbol=sym,
-                            side=side,
-                            qty=abs_qty,
-                            order_type=order_type,
-                            limit_price=limit_px,
-                            est_notional=round(est_notional, 2),
-                            status="SUBMITTED",
-                            broker_order_id=str(res.get("id", "")),
-                            reason=f"Target w={tgt_w:+.2%} (cur={cur_w:+.2%})",
-                        )
-                    )
-                except Exception as exc:
-                    orders.append(
-                        BrokerOrderIntent(
-                            symbol=sym,
-                            side=side,
-                            qty=abs_qty,
-                            order_type=order_type,
-                            limit_price=limit_px,
-                            est_notional=round(est_notional, 2),
-                            status="REJECTED",
-                            reason=str(exc),
-                        )
-                    )
-            else:
-                orders.append(
-                    BrokerOrderIntent(
-                        symbol=sym,
-                        side=side,
-                        qty=abs_qty,
-                        order_type=order_type,
-                        limit_price=limit_px,
-                        est_notional=round(est_notional, 2),
-                        status="DRY_RUN",
-                        reason=f"Target w={tgt_w:+.2%} (cur={cur_w:+.2%})",
-                    )
-                )
-
+    def holdings(self) -> Dict[str, Holding]:
         return {
-            "ok": True,
-            "broker": "alpaca",
-            "mode": ("paper" if self.client.paper else "live") if live_mode else "dry_run",
-            "account": account,
-            "target_weights": target_weights,
-            "diagnostics": diag,
-            "orders": [o.to_dict() for o in orders],
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            _listed_symbol(p): Holding(
+                _listed_symbol(p), p["qty"], p["current_price"], tradable=p["asset_class"] in ("us_equity", "crypto"),
+            )
+            for p in self.list_positions().values()
         }
+
+
+class AlpacaLiveExecutor(PortfolioReconciler):
+    """Reconciles an Alpaca account with the cross-sectional equity strategy."""
+
+    def __init__(self, client: Optional[AlpacaBrokerClient] = None, **kwargs: Any):
+        super().__init__(client or AlpacaBrokerClient(), **kwargs)
+
+
+def is_pair(symbol: str) -> bool:
+    return "/" in symbol
+
+
+def _listed_symbol(item: Dict[str, Any]) -> str:
+    """Symbol of a position or order. Alpaca reports coins as BTC/USD or, in older formats, BTCUSD."""
+    symbol = str(item["symbol"]).upper()
+    return _crypto_pair(symbol) if item.get("asset_class") == "crypto" else symbol
+
+
+def _crypto_pair(symbol: str) -> str:
+    sym = symbol.upper()
+    return f"{sym[:-3]}/USD" if "/" not in sym and sym.endswith("USD") else sym
+
+
+def _error_message(resp: requests.Response) -> str:
+    try:
+        return str(resp.json().get("message") or resp.reason)
+    except (ValueError, AttributeError):
+        return str(resp.reason)
+
+
+def _multi_status_failures(results: List[Dict[str, Any]]) -> Dict[str, str]:
+    """Bulk requests answer 207 with one status per item, so each has to be checked."""
+    failures = {}
+    for item in results:
+        status = int(item.get("status", 200))
+        if status >= 400:
+            body = item.get("body")
+            message = body.get("message", "") if isinstance(body, dict) else ""
+            failures[str(item.get("symbol") or item.get("id"))] = f"{status} {message}".strip()
+    return failures

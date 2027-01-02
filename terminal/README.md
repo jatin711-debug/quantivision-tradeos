@@ -38,7 +38,7 @@ cargo run --locked --release -- --market stocks --symbol NVDA --timeframe 1h --d
 cargo run --locked --release -- --theme amber
 ```
 
-The default API is `http://127.0.0.1:8000`. Change it with `--server` or `QV_SERVER`. An HTTPS base URL selects WSS automatically. Only connect to a trusted dashboard. The Rust client does not read the backend's credentials.
+The default API is `http://127.0.0.1:8000`. Change it with `--server` or `QV_SERVER`. An HTTPS base URL selects WSS automatically. If the dashboard sets `DASHBOARD_API_TOKEN`, pass the same value in `QV_API_TOKEN` or `--token`. Prefer the variable: other users of the machine can see command-line arguments. Only connect to a trusted dashboard. The Rust client does not read the backend's credentials.
 
 ### Read-only by default · opt-in `--trade` mode
 
@@ -48,7 +48,7 @@ By default the terminal is **strictly read-only** (`READ ONLY` badge in the head
 cargo run --locked --release -- --trade
 ```
 
-When `--trade` is active, the header displays `ARMED·TRADE`, and every order (`b` Buy/Long, `s` Short, `x` Close, `K` Kill Switch, or `/buy`, `/short`, `/close`, `/kill`) and local paper automation change (`Space`, `/auto on|off|tf|filter|risk`) requires **2-step confirmation** (`Y` / `Enter` to confirm, `N` / `Esc` to cancel). Press `E` or run `/exec local|alpaca` to switch manual order routing between Local Sim and Alpaca Paper. Paper automation settings always apply only to the server's local simulator — never to a broker.
+When `--trade` is active, the header displays `ARMED·TRADE`, and every order (`b` Buy/Long, `s` Short, `x` Close, `K` Kill Switch, or `/buy`, `/short`, `/close`, `/kill`) and local paper automation change (`Space`, `/auto on|off|tf|filter|risk`) requires **2-step confirmation** (`Y` / `Enter` to confirm, `N` / `Esc` to cancel). Press `E` or run `/exec local|alpaca` to switch manual order routing between Local Sim and Alpaca Paper. Local orders are sized by risk. Alpaca orders use the dollar amount set with `/size` (default $2,000), which the confirmation shows. Paper automation settings always apply only to the server's local simulator — never to a broker.
 
 ## Views & Features
 
@@ -110,12 +110,13 @@ In the command line use `Tab` for completion, `↑` and `↓` for session histor
 | `sort sym\|chg\|price\|rsi\|sig` | Sort the Markets screener |
 | `alert btc > 52000` / `alert rsi < 30` | Arm a price or RSI alert with bell notification (`alerts`, `alert reset`, `alert clear`) |
 | `fc chronos3`, `fc timesfm`, `fc ensemble` | Request 24 forecast bars with the chosen GPU foundation model |
-| `fc fomc volatility` / `fc off` | Pass a scenario note or hide projections |
+| `fc fomc volatility` / `fc off` | Pass an event note, applied by keyword, or hide projections |
 | `backtest btc 90d adaptive` | Run a single-asset backtest (`adaptive`, `carry`, `ml`, `portfolio`, `portfolio_ml`) |
 | `portfolio 90d` / `portfolio 90d ml` | Run a multi-asset cross-sectional portfolio backtest |
 | `auto` / `auto on\|off` | Open the Auto view or pause/resume local paper entries (`--trade`) |
 | `auto tf 5m` / `auto filter trend` / `auto risk 0.25` | Configure local paper signal candle, regime filter, or risk % (`--trade`, while paused) |
 | `buy`, `short`, `close`, `kill`, `reset-kill` | Execution & kill switch with 2-step confirmation (only with `--trade`) |
+| `exec local\|alpaca` / `size 500` | Choose where manual orders go, and the dollar size of Alpaca paper orders (`--trade`) |
 | `desk`, `markets`, `depth`, `backtest`, `alpaca`, `gpu`, `auto` | Switch views |
 | `risk` / `ledger` | Inspect local risk limits or full positions & closed trades |
 

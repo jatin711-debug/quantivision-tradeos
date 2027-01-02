@@ -102,6 +102,7 @@ fn snapshot(market: Market) -> Snapshot {
             strategy: "adaptive".into(),
             timeframe: native.to_string(),
             native_timeframe: native.to_string(),
+            max_holding_bars: 120,
             risk_pct: 0.5,
         }),
         capital: if market == Market::Crypto {
@@ -272,6 +273,11 @@ fn report(spec: Backtest) -> Report {
         } else {
             1.12
         },
+        sharpe_confidence_pct: Some(if spec.strategy.is_portfolio() {
+            93.0
+        } else {
+            71.0
+        }),
         max_drawdown_pct: if spec.strategy.is_portfolio() {
             4.85
         } else {
@@ -295,8 +301,7 @@ fn report(spec: Backtest) -> Report {
                 oos_return_pct: ret,
                 oos_sharpe: ret * 1.4,
                 oos_trades: 4,
-                val_rank_ic: Some(0.08 + ret * 0.01),
-                val_auc: Some(0.53),
+                oos_rank_ic: Some(0.08 + ret * 0.01),
             })
             .into();
     } else {
