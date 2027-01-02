@@ -16,6 +16,7 @@ Examples:
     python nautilus_cli.py live-risk
     python nautilus_cli.py book
     python nautilus_cli.py live-book --mode timed
+    python nautilus_cli.py paper-pair
 
 Live commands use testnet or paper accounts unless told otherwise. Real-money
 accounts also need TRADING_MODE=live in the environment.
@@ -38,6 +39,7 @@ from nautilus_engine.backtest.runner import NautilusBacktestRunner, WalkForwardR
 from nautilus_engine.book import BookDataError, BookMode, backtest_book, load_book_prices
 from nautilus_engine.book.simulator import FIRST_TEST_DAY, UNSEEN_FROM
 from nautilus_engine.config import AssetClassType, BacktestSettings, get_settings
+from nautilus_engine.data.binance_futures import BinanceDataError
 from nautilus_engine.data.catalog import MarketDataCatalog, data_source, is_synthetic
 from nautilus_engine.data.universe import funding_for_bars, load_universe
 from nautilus_engine.live.alpaca_executor import AlpacaLiveExecutor
@@ -45,6 +47,8 @@ from nautilus_engine.live.binance_executor import BinanceLiveExecutor, BinanceTe
 from nautilus_engine.live.book_executor import BookExecutor, book_request
 from nautilus_engine.live.broker import BrokerError
 from nautilus_engine.live.node import build_binance_trading_node
+from nautilus_engine.live.pair_executor import PairExecutor
+from nautilus_engine.live.paper_perps import MIN_DAYS_FOR_SHARPE, PaperPerpsAccount
 from nautilus_engine.live.planning import RebalanceAborted
 from nautilus_engine.live.reconcile import PortfolioReconciler, RebalanceRequest
 from nautilus_engine.live.risk_state import LiveRiskState
@@ -305,6 +309,53 @@ def cmd_live_book(args: argparse.Namespace) -> None:
     )
 
 
+def cmd_paper_pair(args: argparse.Namespace) -> None:
+    path = get_settings().paper_pair_path
+    if path.exists() and args.capital is not None:
+        sys.exit(f"error: {path} is already open. Run without --capital, or move the file away to start over")
+    if args.status and not path.exists():
+        sys.exit("error: No paper account yet. Run paper-pair without --status to open one")
+
+    account = PaperPerpsAccount(path, 100_000.0 if args.capital is None else args.capital)
+    results: Dict[str, Any] = {}
+    if args.status:
+        account.get_account()
+    else:
+        results["rebalance"] = PairExecutor(account).rebalance()
+        print_paper_orders(results["rebalance"])
+    results["account"] = account.report()
+    print_paper_account(results["account"])
+    write_json(args.json_out, results)
+    if not args.status and not results["rebalance"]["ok"]:
+        sys.exit(1)
+
+
+def print_paper_orders(result: Dict[str, Any]) -> None:
+    filled = [order for order in result["orders"] if order["status"] == "SUBMITTED"]
+    traded = sum(order["est_notional"] for order in filled)
+    print(f"Signals of {result['diagnostics']['decided_on']}: {len(filled)} paper trades worth ${traded:,.0f}")
+    for order in result["orders"]:
+        if order["status"] != "SUBMITTED":
+            print(f"  {order['status']} {order['side']} {order['symbol']}: {order['reason']}")
+
+
+def print_paper_account(report: Dict[str, Any]) -> None:
+    sharpe, days = report["sharpe_ratio"], report["days_recorded"]
+    sides = {
+        "Long": {s: w for s, w in report["positions"].items() if w > 0},
+        "Short": {s: w for s, w in report["positions"].items() if w < 0},
+    }
+    print(f"\nCrypto pair, paper account opened on {report['opened'][:10]}")
+    print(f"  Equity        ${report['equity']:,.2f} ({report['return_pct']:+.2f}% on ${report['starting_capital']:,.0f})")
+    print(f"  Worst loss    {report['worst_loss_pct']:.2f}% ({days} day{'' if days == 1 else 's'} recorded)")
+    print(f"  Sharpe ratio  {f'{sharpe:.2f}' if sharpe is not None else f'after {MIN_DAYS_FOR_SHARPE} days'}")
+    print(f"  Funding       ${report['funding']:+,.2f}, fees ${report['fees']:,.2f} on ${report['traded']:,.0f} traded")
+    for side, weights in sides.items():
+        largest = sorted(weights.items(), key=lambda item: -abs(item[1]))[:5]
+        names = ", ".join(f"{symbol.removesuffix('USDT')} {abs(weight):.1%}" for symbol, weight in largest)
+        print(f"  {side:<13} {sum(abs(w) for w in weights.values()):.1%} in {len(weights)} markets. Largest: {names or 'none'}")
+
+
 def cmd_live_binance(args: argparse.Namespace) -> None:
     node = build_binance_trading_node(
         symbols=args.symbols,
@@ -480,6 +531,12 @@ def main() -> None:
     p_lbook.add_argument("--execute", action="store_true", help="Submit paper/broker orders (default: dry-run preview)")
     p_lbook.set_defaults(func=cmd_live_book)
 
+    p_pair = sub.add_parser("paper-pair", help="Trade the crypto pair in a local paper account. Run once a day after 00:00 UTC")
+    p_pair.add_argument("--capital", type=float, help="Starting capital of a new account (default: 100000)")
+    p_pair.add_argument("--status", action="store_true", help="Show the account without trading")
+    p_pair.add_argument("--json-out", default="")
+    p_pair.set_defaults(func=cmd_paper_pair)
+
     p_risk = sub.add_parser("live-risk", help="Show or reset the drawdown baselines of live accounts")
     p_risk.add_argument("--reset", metavar="ACCOUNT", help="Resume an account halted by drawdown, e.g. alpaca:paper")
     p_risk.set_defaults(func=cmd_live_risk)
@@ -487,7 +544,7 @@ def main() -> None:
     args = parser.parse_args()
     try:
         args.func(args)
-    except (RebalanceAborted, BookDataError, BrokerError, PermissionError, ValueError) as exc:
+    except (RebalanceAborted, BookDataError, BinanceDataError, BrokerError, PermissionError, ValueError) as exc:
         sys.exit(f"error: {exc}")
 
 

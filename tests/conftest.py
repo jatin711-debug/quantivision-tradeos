@@ -16,6 +16,7 @@ def offline_engine(tmp_path_factory):
             "DATA_CATALOG_PATH": root / "catalog",
             "MODEL_STORE_PATH": root / "models",
             "LIVE_STATE_PATH": root / "live_risk_state.json",
+            "PAPER_PAIR_PATH": root / "paper_pair_account.json",
             "DISABLE_LIVE_FEEDS": "true",
             "DISABLE_GPU_PREWARM": "true",
             "TRADING_MODE": "paper",

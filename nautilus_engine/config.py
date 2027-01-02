@@ -146,6 +146,10 @@ class EngineSettings:
     live_state_path: Path = field(
         default_factory=lambda: Path(os.getenv("LIVE_STATE_PATH", "./live_risk_state.json"))
     )
+    # Cash, positions and daily results of the crypto pair's paper account
+    paper_pair_path: Path = field(
+        default_factory=lambda: Path(os.getenv("PAPER_PAIR_PATH", "./paper_pair_account.json"))
+    )
 
     # Dashboard API access, see dashboard/security.py
     dashboard_api_token: str = field(default_factory=lambda: os.getenv("DASHBOARD_API_TOKEN", "").strip())

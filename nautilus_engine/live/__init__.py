@@ -9,6 +9,9 @@ Everything that runs against live markets.
 - `risk_state`        drawdown and daily-loss baselines, kept across restarts
 - `broker`            the contract the venue clients implement
 - `alpaca_executor`, `binance_executor`   venue clients
+- `book_executor`     trades the diversified book on Alpaca
+- `paper_perps`       paper account for perpetual futures, with real quotes and funding
+- `pair_executor`     trades the crypto pair in that paper account
 """
 
 from nautilus_engine.live.alpaca_executor import AlpacaBrokerClient, AlpacaLiveExecutor

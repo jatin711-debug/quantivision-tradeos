@@ -234,6 +234,10 @@ python3 nautilus_cli.py book
 # Preview its orders for an Alpaca account (dry-run by default; pass --execute to submit)
 python3 nautilus_cli.py live-book --mode timed
 
+# Trade the crypto pair (taker flow and funding) in a local paper account, once a day
+python3 nautilus_cli.py paper-pair
+python3 nautilus_cli.py paper-pair --status
+
 # Multi-asset US Equities Purged ML Walk-Forward Portfolio (11 tickers, monthly rebalance)
 python3 nautilus_cli.py portfolio --asset equities \
   --symbols AAPL MSFT NVDA AMZN GOOGL META AMD JPM V SPY QQQ \
@@ -247,6 +251,21 @@ python3 nautilus_cli.py portfolio --asset crypto \
 # Preview Alpaca Paper rebalance orders (dry-run by default; pass --execute to submit)
 python3 nautilus_cli.py live-alpaca --symbols AAPL MSFT NVDA AMZN GOOGL META AMD JPM V SPY QQQ
 ```
+
+### Paper trading the crypto pair
+
+`paper-pair` holds about 45 Binance perpetual futures, long and short, chosen by market-order flow and funding. It is the best candidate so far and [not proven](docs/strategy_validation.md#the-crypto-pair), so it runs on paper only. It uses Binance's real quotes and funding payments, needs no API key and can't send an order.
+
+Run it once a day shortly after 00:00 UTC. With cron, on a computer whose clock is set to UTC:
+
+```cron
+5 0 * * *  cd /path/to/quantivision-tradeos && python3 nautilus_cli.py paper-pair >> paper_pair.log 2>&1
+```
+
+- A missed day is caught up on the next run: funding is settled for the whole gap, and the account is traded to the latest targets.
+- If any price can't be downloaded, nothing is traded. Run it again later.
+- `--capital 20000` sets the size of a new account. The account is the file `PAPER_PAIR_PATH`. Move it away to start over.
+- Binance's futures API must be available from your location.
 
 ### How live rebalances protect the account
 
@@ -306,6 +325,7 @@ Implemented via Lightweight Charts v5 `ISeriesPrimitive` Canvas2D rendering ([`d
 |---|---|---|
 | **`AdaptiveRegimeStrategy`** | [`adaptive_regime_strategy.py`](nautilus_engine/strategies/adaptive_regime_strategy.py) | EMA-200 macro filter + causal regime-conditioned trend vs. mean-reversion vs. high-volatility logic with ATR trailing stops |
 | **Diversified daily book** | [`book/`](nautilus_engine/book) | Ten ETFs, BTC and ETH, decided once a day. The timed version is always shown next to the same assets untimed. [Results and limits](docs/strategy_validation.md) |
+| **Crypto pair** | [`crypto_pair/`](nautilus_engine/crypto_pair) | 50 most traded Binance perpetuals, long and short by taker flow and funding. Paper account only. [Results and limits](docs/strategy_validation.md#the-crypto-pair) |
 | **`CryptoCarryTrendStrategy`** | [`crypto_alpha_strategy.py`](nautilus_engine/strategies/crypto_alpha_strategy.py) | Maker-First Post-Only limit entries + perpetual funding crowding filter + OFI toxic-flow guard |
 | **`MLAlphaStrategy`** | [`ml_alpha_strategy.py`](nautilus_engine/strategies/ml_alpha_strategy.py) | Real-time bar inference on triple-barrier `PurgedAlphaEnsemble` (LightGBM + XGBoost) |
 | **`CrossSectionalAlphaStrategy`** | [`cross_sectional_portfolio.py`](nautilus_engine/strategies/cross_sectional_portfolio.py) | Multi-asset basket in one Nautilus `BacktestEngine`: skip-window momentum, optional `PurgedCrossSectionalRanker` blend, volatility targeting, risk parity, and graduated DD de-risking |
@@ -331,6 +351,7 @@ Copy [`.env.example`](.env.example) to `.env`. Never commit `.env` or API secret
 | `MODEL_STORE_PATH` | `./models/saved` | Persisted ML model artifacts |
 | `DATABASE_PATH` | `./nautilus_trading.db` | SQLite database for trades & open positions |
 | `LIVE_STATE_PATH` | `./live_risk_state.json` | Equity peaks and daily baselines of live broker accounts |
+| `PAPER_PAIR_PATH` | `./paper_pair_account.json` | Paper account of the crypto pair |
 | `DASHBOARD_API_TOKEN` | *(empty)* | Required from every API client when set. Without it, only this computer can connect |
 | `DASHBOARD_ALLOWED_ORIGINS` | *(empty)* | Extra browser origins allowed to call the API, comma separated |
 | `MAX_DAILY_LOSS_PCT` / `MAX_DRAWDOWN_PCT` | `0.03` / `0.10` | Daily loss circuit breaker (3%) & hard drawdown kill switch (10%) |
@@ -348,6 +369,7 @@ Copy [`.env.example`](.env.example) to `.env`. Never commit `.env` or API secret
 |---|---|---|
 | `book` | Backtest the diversified daily book against the same assets untimed and SPY | `--start`, `--cost-multiplier`, `--trials`, `--refresh`, `--json-out` |
 | `live-book` | Reconcile the book on Alpaca (dry-run default) | `--mode {timed,passive}` (required), `--equity` (dry runs), `--execute` |
+| `paper-pair` | Trade the crypto pair in a local paper account | `--capital` (new accounts), `--status`, `--json-out` |
 | `backtest` | Single-asset deterministic NautilusTrader backtest | `--asset {crypto,equities}`, `--symbol`, `--timeframe`, `--strategy {adaptive,carry_trend,ml_walkforward}`, `--capital`, `--bars`, `--days`, `--folds`, `--maker`/`--no-maker` (default: only `carry_trend` enters passively), `--spot-fees`, `--long-only`, `--trials`, `--refresh`, `--allow-synthetic`, `--json-out` |
 | `portfolio` | Multi-asset cross-sectional portfolio backtest | `--asset`, `--symbols ...`, `--timeframe`, `--top-k`, `--bottom-k`, `--rebalance-bars`, `--use-ml`, `--walk-forward`, `--ml-weight`, `--folds`, `--maker`, `--long-only`, `--json-out` |
 | `multi` | Benchmark multiple symbols independently | `--asset`, `--symbols ...`, `--strategy {adaptive,carry_trend}`, `--timeframe`, `--maker`/`--no-maker` |

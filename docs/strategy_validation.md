@@ -4,7 +4,7 @@ Which strategies make money after costs, on data they were not designed on? We t
 
 **Nothing we tested is proven to beat simply holding a diversified mix of the same assets.** What did hold up is the mix itself: about 10% a year with about two thirds of SPY's worst loss. It is in the engine as the [diversified daily book](#the-diversified-daily-book), for backtests and paper trading.
 
-**The best candidate is a [pair of crypto strategies](#the-crypto-pair)**, but much of its recent profit came from two lucky days, and it needs access to perpetual futures. [Putting 20% of the held mix into it](#combining-the-mix-and-the-crypto-pair) added about 2% a year for roughly the same risk. The funding half then had its worst month on record in December 2026, the first month that none of this work had seen. [DeepLOB](#deeplob-and-order-books), the [trading networks](#trading-networks-and-ready-made-forecasters) and our own ML model all failed after costs.
+**The best candidate is a [pair of crypto strategies](#the-crypto-pair)**, but much of its recent profit came from two lucky days, and it needs access to perpetual futures. [Putting 20% of the held mix into it](#combining-the-mix-and-the-crypto-pair) added about 2% a year for roughly the same risk. The funding half then had its worst month on record in December 2026, the first month that none of this work had seen. The pair now runs in a [paper account](#the-pair-in-the-engine), so that 2027 can decide. [DeepLOB](#deeplob-and-order-books), the [trading networks](#trading-networks-and-ready-made-forecasters) and our own ML model all failed after costs.
 
 This is research, not personal financial advice.
 
@@ -77,7 +77,7 @@ Pass rules, written down before any result: positive in both periods, a Sharpe r
 
 Crypto trend results assume spot trading at 30 bps per side. Long-short books trade perpetual futures at 7 to 10 bps per side and pay actual funding. ETFs cost 2 bps and fill at the next open. Crypto trend was also run on perpetual futures, with similar results. SPY scores 0.76 here and 0.79 in the first table because that one compares it with the T-bill fund the book really holds.
 
-**The crypto funding book had the best score, and it is not in the engine.** It buys the ten coins with the lowest funding rates and shorts the ten with the highest. Four reasons for caution:
+**The crypto funding book had the best score.** It now trades in a paper account as half of the [crypto pair](#the-pair-in-the-engine). It buys the ten coins with the lowest funding rates and shorts the ten with the highest. Four reasons for caution:
 
 - It lost 14.6% in December 2026, after these results were computed. With that month, its 2024-26 Sharpe ratio drops from 1.28 to 1.04.
 - After the first 46 attempts, luck alone would be expected to produce a best Sharpe of about 1.26. Corrected for that, the chance that this one is real is 51% on the unseen years and 25% over the whole period. The pass mark is 95%.
@@ -175,7 +175,18 @@ The SPY column is the return left after removing each rule's market exposure. No
 - The extra 1.8% a year has t = 2.0 over the whole period and 1.4 on 2024-26. Both overstate the evidence, because the pair was chosen after seeing these years.
 - In December 2026 the combined mix lost 2.7%, against 1.8% for the mix alone.
 - It inherits the pair's limits: a few lucky days, a few coins that matter a lot, and the need for perpetual futures.
-- Taker flow is not in the engine yet, so this mix can't be run from it.
+- The engine runs the two halves of this mix separately, the held mix on Alpaca and the pair in its paper account. Nothing moves money between them.
+
+### The pair in the engine
+
+`python3 nautilus_cli.py paper-pair` trades the pair in a local paper account with Binance's real quotes and funding payments. It never uses real money. Run it once a day shortly after 00:00 UTC.
+
+- **Same rules:** on the same data, the engine's weights equal the research's on all 2,283 days from October 2020 to December 2026.
+- **Same results:** we replayed 2026 through the engine day by day, in three parts of four months. It made 9.1%, 1.1% and 8.2%, against 9.5%, 1.2% and 7.9% in the research. The daily results move together almost perfectly (correlation above 0.998).
+- **Two small differences:** a live run can't rank a market that closed during the past week. And the research took LIT for an old coin, although the ticker had passed to a new one in December 2025. The engine waits until the new one has traded for half a year.
+- **No stop:** unlike the other accounts, this one keeps trading through a large loss. The tested rules have no stop, and a pause would spoil the record.
+- **Fills:** orders pay the real spread and the 5 bps taker fee. Size beyond the best quote is free, which is a little kinder than reality for the smallest coins.
+- **What to expect:** if the backtest is right, about 12% a year with losses of 10% to 14% along the way. One year can't prove it. The Sharpe ratio is shown after 90 days.
 
 ## DeepLOB and order books
 
@@ -226,6 +237,7 @@ All of them fail. The two larger networks got 5 random starts instead of the pla
 
 ## What changed in the engine
 
+- **The crypto pair trades in a paper account**, with the command `paper-pair`.
 - **Backtests now pay and collect funding on perpetual futures.** They ignored it before. On daily BTC it cost seven times the commissions.
 - **Funding history now covers the whole backtest.** Requests for more than 250 days used to return only the oldest 250, and the last rate was reused from there on.
 - **Every report shows the chance that its Sharpe ratio is above zero.** Pass `--trials N` with the number of variants you have tried. The best of many attempts has to clear a higher bar.

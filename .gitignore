@@ -12,3 +12,4 @@ data_catalog/
 validation_results.csv
 /target/
 live_risk_state.json
+paper_pair_account.json
