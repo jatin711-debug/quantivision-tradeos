@@ -1,10 +1,10 @@
-# Strategy validation, 1 January 2027
+# Strategy validation, 2 January 2027
 
-Which strategies make money after costs, on data they were not designed on? We tested 46 variants in two rounds: published strategies, our own ML model and four trading networks. The pass rules were fixed first, and each variant ran once on 2024 to 2026. We also tested DeepLOB and three simpler models on real order books, and the two forecasting models in the app.
+Which strategies make money after costs, on data they were not designed on? We tested 49 variants in three rounds: published strategies, our own ML model and four trading networks. The pass rules were fixed first, and each variant ran once on 2024 to 2026. We also tested DeepLOB and three simpler models on real order books, and the two forecasting models in the app.
 
 **Nothing we tested is proven to beat simply holding a diversified mix of the same assets.** What did hold up is the mix itself: about 10% a year with about two thirds of SPY's worst loss. It is in the engine as the [diversified daily book](#the-diversified-daily-book), for backtests and paper trading.
 
-**The best candidate is a [pair of crypto strategies](#the-crypto-pair)**, but much of its recent profit came from two lucky days, and it needs access to perpetual futures. [DeepLOB](#deeplob-and-order-books), the [trading networks](#trading-networks-and-ready-made-forecasters) and our own ML model all failed after costs.
+**The best candidate is a [pair of crypto strategies](#the-crypto-pair)**, but much of its recent profit came from two lucky days, and it needs access to perpetual futures. [Putting 20% of the held mix into it](#combining-the-mix-and-the-crypto-pair) added about 2% a year for roughly the same risk. The funding half then had its worst month on record in December 2026, the first month that none of this work had seen. [DeepLOB](#deeplob-and-order-books), the [trading networks](#trading-networks-and-ready-made-forecasters) and our own ML model all failed after costs.
 
 This is research, not personal financial advice.
 
@@ -77,9 +77,10 @@ Pass rules, written down before any result: positive in both periods, a Sharpe r
 
 Crypto trend results assume spot trading at 30 bps per side. Long-short books trade perpetual futures at 7 to 10 bps per side and pay actual funding. ETFs cost 2 bps and fill at the next open. Crypto trend was also run on perpetual futures, with similar results. SPY scores 0.76 here and 0.79 in the first table because that one compares it with the T-bill fund the book really holds.
 
-**The crypto funding book had the best score, and it is not in the engine.** It buys the ten coins with the lowest funding rates and shorts the ten with the highest. Three reasons for caution:
+**The crypto funding book had the best score, and it is not in the engine.** It buys the ten coins with the lowest funding rates and shorts the ten with the highest. Four reasons for caution:
 
-- After all 46 attempts, luck alone would be expected to produce a best Sharpe of about 1.26. Corrected for that, the chance that this one is real is 51% on the unseen years and 25% over the whole period. The pass mark is 95%.
+- It lost 14.6% in December 2026, after these results were computed. With that month, its 2024-26 Sharpe ratio drops from 1.28 to 1.04.
+- After the first 46 attempts, luck alone would be expected to produce a best Sharpe of about 1.26. Corrected for that, the chance that this one is real is 51% on the unseen years and 25% over the whole period. The pass mark is 95%.
 - A handful of coins made the money. Without the five best, it lost money before 2024 and scored 0.63 after. Without the ten best, nothing is left.
 - It needs leverage and short positions in about 20 perpetuals, which retail accounts in Canada, the UK and the US mostly cannot open on Binance.
 
@@ -94,7 +95,7 @@ Same pass rules. Results after costs.
 | Strategy | Sharpe to 2023 | Sharpe 2024-26 | At double costs | Verdict |
 |---|---|---|---|---|
 | **Crypto taker flow**: buy the ten coins with the strongest buying over the past week, short the ten with the strongest selling | 0.96 | 0.84 | 0.66 | Pass, not significant |
-| **Taker flow and funding**, half each | 1.01 | 1.29 | 1.12 | Best result, fragile (see below) |
+| **Taker flow and funding**, half each | 1.01 | 1.29 | 1.12 | Best result, fragile; 1.14 with December 2026 (see below) |
 | **Treasuries at month end**: TLT for the last five days, traded at the close | 0.62 | 0.64 | 0.55 | Pass, not significant |
 | The same, traded at the next open | 0.42 | 0.22 | 0.14 | Fail |
 | **One-day dips in 15 ETFs**, traded at the same close | 0.95 | 0.99 | 0.79 | Not feasible: needs the closing price |
@@ -106,21 +107,75 @@ Same pass rules. Results after costs.
 | BTC for a day after very negative funding | 0.75 | 0.54 | 0.36 | Pass, but the same rule on ETH lost money |
 | Shorting new perpetual listings against BTC | 0.40 | 0.21 | 0.19 | Fail: worst loss 83% |
 
-The double-cost column covers 2024-26. Taker flow spreads its trades over the seven days of the week. Traded once a week, as first planned, it scored 0.82 and 0.95. Every weekday, universe size and cost level we tried stayed positive in both periods.
+Crypto results in this table and in round one's stop on 30 November 2026. The double-cost column covers 2024-26. Taker flow spreads its trades over the seven days of the week. Traded once a week, as first planned, it scored 0.82 and 0.95. Every weekday, universe size and cost level we tried stayed positive in both periods.
 
-**The timing of ETF orders decides everything.** The month-end and dip rules work only when traded in the closing auction. The engine trades ETFs at the next open, so neither is in it. A bundle of four ETF rules, chosen on the years before 2024, scored 0.61 from February 2024 with decisions at 15:30, and 0.79 if it could have seen the closing price.
+**The timing of ETF orders decides everything.** The month-end and dip rules work only when traded in the closing auction. The engine trades ETFs at the next open, so neither is in it. [Round three](#trading-at-the-close-in-a-simulated-account) tests them on the held mix. A bundle of four ETF rules, chosen on the years before 2024, scored 0.61 from February 2024 with decisions at 15:30, and 0.79 if it could have seen the closing price.
 
 ### The crypto pair
 
 ![Growth of $100 after costs for the crypto pair, SPY and the held mix](research/figures/growth.png)
 
-Taker flow and funding, half each at 10% volatility, made about 13% a year with a worst loss of 14%. It is the strongest candidate so far, and not proven:
+Taker flow and funding, half each at 10% volatility, made about 12% a year with a worst loss of 14%, from October 2020 to December 2026. It is the strongest candidate so far, and not proven:
 
-- **Two days made 40% of its 2024-26 profit.** On 4 April and 13 November 2026, two small coins it held rose 269% and 350%. Being short either would have cost as much. Without its five best days the Sharpe ratio is 0.70. SPY drops to 0.28 on the same test, so this is harsh, but SPY's best days don't come from one holding.
-- **Luck:** corrected for 46 attempts, the chance that it is real is 53% on the unseen years.
+- **The first fresh month was a bad one.** The pair was picked after seeing data up to November 2026. In December the pair lost 4.7%. Its funding half lost 14.6%, the worst month on record, and taker flow was flat. That took the pair's 2024-26 Sharpe ratio from 1.29 to 1.14.
+- **Two days made 45% of its 2024-26 profit.** On 4 April and 13 November 2026, two small coins it held rose 269% and 350%. Being short either would have cost as much. Without its five best days the Sharpe ratio is 0.50.
+- **Luck:** corrected for 49 attempts, the chance that it is real is 39% on the unseen years. Before December it was 52%. The pass mark is 95%.
 - **Few coins:** without its ten best coins, taker flow makes almost nothing.
 - **Overlap:** taker flow adds 9.7% a year beyond funding and momentum, but that is not significant (t = 1.3).
 - **Access:** it needs short positions in perpetual futures, which many countries restrict for retail accounts.
+
+## Round three: combining small edges, and new data
+
+Institutions earn from many small, unrelated edges, cheap trading and unusual data. This round tested each idea with free data and Alpaca's order types.
+
+### Trading at the close in a simulated account
+
+The two closing-auction rules from round two used only the mix's T-bill money (30% of the account). Decisions were made at 15:30 New York time and filled at the official close, from 7 February 2024 to 31 December 2026.
+
+| | Mix alone | Mix and both rules |
+|---|---|---|
+| Sharpe ratio | 0.64 | 0.69 |
+| Return above cash | 5.9% a year | 7.0% a year |
+| Worst loss | -9.7% | -10.9% |
+| Sharpe ratio at double costs | 0.66 | 0.61 |
+| Sharpe ratio with $25,000 in whole shares | 0.65 | 0.69 |
+
+**Verdict: fail.** The pass rules required a gain at double costs. The extra 1.2% a year is also not significant (t = 0.9). Trading at the close is therefore not in the engine. Costs were set at 2 bps a side. Closing-auction fills may cost less, and at 1 bp the gain is 1.5% a year (t = 1.2), but only paper trading can measure that.
+
+### Short selling and earnings surprises
+
+The universe is the S&P 500 and S&P 400 as they were on each day, about 900 stocks. Each rule buys a fifth of them in equal weights, at the open after the data is public, for 5 bps a side.
+
+| Strategy | Against the average stock, to 2023 | Against the average stock, 2024-26 | Against SPY, 2024-26 | Verdict |
+|---|---|---|---|---|
+| **Light shorting**: least short selling over the past five days, held 20 days | +0.8% a year | +2.8% (t = 1.3) | -0.1% | Fail, narrowly |
+| **Few days to cover**: smallest short interest for the stock's volume (from 2018) | -0.2% | +3.7% (t = 0.8) | -1.5% | Fail |
+| **Earnings drift**: best reaction to an earnings release, held 60 days | +1.2% (t = 1.1) | -0.8% | -4.9% | Fail |
+
+The SPY column is the return left after removing each rule's market exposure. None is positive, so holding SPY did as well or better. The earnings result fits [earlier research](https://anderson-review.ucla.edu/is-post-earnings-announcement-drift-a-thing-again), which found that this drift had disappeared from all but the smallest stocks by 2006.
+
+- **Missing companies:** the free price source lacks many delisted stocks: 39% of the index members in 2012, 9% in 2024 and 5% in 2026. Results before 2024 are less reliable for it. The earnings test covers only companies still in an S&P index today.
+- **Insider buying is not tested.** The SEC asks automated downloads of its bulk files to identify themselves with a contact address, and we have not set one.
+
+### Combining the mix and the crypto pair
+
+20% of the account moves from T-bills into the [crypto pair](#the-crypto-pair), reset once a month. The weight was fixed before the test, which runs from October 2020 to December 2026.
+
+| | Sharpe to 2023 | Sharpe 2024-26 | Return, whole period | Worst loss, whole period |
+|---|---|---|---|---|
+| Mix alone | 0.87 | 0.73 | 10.5% a year | -20.1% |
+| **Mix with 20% in the pair** | 1.03 | 0.96 | 12.4% a year | -21.0% |
+| The same, at double the pair's trading costs | 0.98 | 0.91 | 12.0% a year | -21.3% |
+| The same, without the pair's five best days in each period | 0.95 | 0.75 | 11.0% a year | -21.0% |
+| SPY | 0.69 | 0.79 | 15.0% a year | -26.3% |
+
+**This is the most useful result so far, and it is not proven.** The two hardly move together (weekly correlation -0.11), so the pair adds return without adding much risk. With 10% or 30% in the pair, the Sharpe ratio also rises in both periods.
+
+- It missed one of its four checks: the worst loss before 2024 was 0.9 points larger. 2022 was worse too, at -15.0% against -13.8%.
+- The extra 1.8% a year has t = 2.0 over the whole period and 1.4 on 2024-26. Both overstate the evidence, because the pair was chosen after seeing these years.
+- In December 2026 the combined mix lost 2.7%, against 1.8% for the mix alone.
+- It inherits the pair's limits: a few lucky days, a few coins that matter a lot, and the need for perpetual futures.
+- Taker flow is not in the engine yet, so this mix can't be run from it.
 
 ## DeepLOB and order books
 
@@ -179,9 +234,9 @@ All of them fail. The two larger networks got 5 random starts instead of the pla
 
 ## Method
 
-- **Data:** 935 Binance perpetuals and 713 spot pairs from the public archive, delisted ones included, with every funding payment. ETFs from Yahoo, adjusted for dividends. Coins are chosen by trading volume known at the time.
+- **Data:** 935 Binance perpetuals and 713 spot pairs from the public archive, delisted ones included, with every funding payment. ETFs and stocks from Yahoo, adjusted for dividends. Short selling from FINRA's daily and twice-monthly files, earnings dates from SEC filings, index members from Wikipedia's lists of changes. Coins are chosen by trading volume known at the time.
 - **No hindsight:** a signal from one day's close is traded at the next price on offer. Rules keep their published settings.
-- **One look:** the list of candidates was frozen before any 2024 to 2026 result was computed, and each ran once. Round two used the same years again, and some of its sources had already seen part of them. Only results from 2027 on are a clean test.
+- **One look:** the list of candidates was frozen before any 2024 to 2026 result was computed, and each ran once. Rounds two and three used the same years again, and some of their sources had already seen part of them. Only results from 2027 on are a clean test.
 - **After the first look**, three things changed in the book. Asset-class trend now spreads its trades over the month, because one trading day had been lucky. The coins' cash is kept apart, so that their orders can always be paid. Uninvested crypto cash earns no interest. Together with one more month of data, these lowered the timed book's unseen Sharpe ratio from 0.89 to 0.72. The table shows the lower number.
 
 The literature behind the candidates is in [profitable trading strategies](research/profitable_trading_strategies.md), with detailed notes in [`research/notes`](research/notes). Round two draws on [order book models](research/notes/order_book_deep_learning.md), [forecasting and trading networks](research/notes/deep_forecasting_and_trading_networks.md) and a [survey of other strategies](research/notes/strategy_survey.md).
